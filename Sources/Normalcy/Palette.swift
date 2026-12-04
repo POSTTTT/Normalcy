@@ -39,13 +39,14 @@ final class Palette: ObservableObject {
     var installed: [AppItem] = [] // apps in the Applications folders, by name
     @Published var files: [AppItem] = [] // "o fi" / "o fo": what Spotlight found for the name typed
     var searchFiles: (String, Bool, @escaping ([AppItem]) -> Void) -> Void = App.searchFiles // name, folders?, done
+    var stopFileSearch: () -> Void = App.stopFileSearch
     var outputs: [AppItem] = [] // sound output devices, for "vol out"; refreshed when the bar opens
     var volumeInfo: (String?) -> VolumeInfo? = App.volumeInfo
     var currentOutput: (String?) -> String? = App.currentOutput // the Mac's, or that app's
     @Published var windows: [WindowItem] = [] // every window on every desktop, for "b "; refreshed when the bar opens
     @Published var windowShots: [CGWindowID: NSImage] = [:] // window -> its picture, taken when the grid shows
     var loadShots: ([CGWindowID]) -> Void = { _ in }
-    var pickWindow: (WindowItem) -> Void = { _ in }
+    var pickWindow: (WindowItem, Bool) -> Void = { _, _ in } // window, keep the bar open?
     @Published var fill: CGRect? // after a half: the area left, which the window picked from "b " goes to
     var previousWindow: CGWindowID? // the one used before the front one; "b " starts on it, like Cmd+Tab
     @Published var selected = 0
@@ -74,6 +75,10 @@ final class Palette: ObservableObject {
     @Published var hints: [Hint] = []
     var loadHints: () -> [CGRect] = { [] } // AX coordinates
     var clickHint: (Command) -> Void = { _ in }
+    private var hintsLoaded = false // for this "cl ", even if the window had nothing to label
+
+    func parse(_ text: String) -> Command? { Command.parse(text, defs(), volumeKeys: volumeKeys()) }
+    func volumeParts(_ arg: String) -> (app: String?, verb: String, rest: String)? { Command.volumeParts(arg, defs(), volumeKeys()) }
 
     // The desktop-related command being typed or highlighted, if any.
     var desktopCommand: CommandDef? {
@@ -88,7 +93,7 @@ final class Palette: ObservableObject {
     var layoutPreview: CGRect? {
         if let fill, windowMatches != nil { return fill }
         if pointerMode == .pointer { return pointerPreview() && (pointerArea.width < 1 || pointerArea.height < 1) ? pointerArea : nil }
-        switch Command.parse(text, defs()) {
+        switch parse(text) {
         case .layout(let r): return r
         case .tabToWindow(let r): return r
         case let cmd? where window != nil && screen != nil:
@@ -129,7 +134,7 @@ final class Palette: ObservableObject {
             let isWindow = { (d: CommandDef) in Action(rawValue: d.id)?.isWindow == true }
             return defs.filter { !isWindow($0) } + defs.filter(isWindow)
         }
-        if s.contains(" ") { return defs.filter { $0.names.contains(head) } }
+        if s.contains(" ") { return Command.lookup(head, in: defs).map { [$0] } ?? [] }
         let exact = Command.lookup(head, in: defs).map { [$0] } ?? []
         let prefix = defs.filter { d in !exact.contains(d) && d.names.contains { $0 != head && $0.hasPrefix(head) } }
         let title = defs.filter { d in
@@ -168,12 +173,21 @@ final class Palette: ObservableObject {
         let words = text.split(separator: " ")
         guard words.count == 1, text.hasSuffix(" "),
               let d = Command.lookup(String(words[0]), in: defs()) else { return nil }
-        let own = volumeKeys().map(String.init)
-        return Action(rawValue: d.id)?.argName.map { name in
-            guard d.id == Action.volume.rawValue, own.count >= 2 else { return Command.spell(name, defs()) }
-            let keys = own.count == 2 ? own.joined(separator: " ") : "<left> <down> <up> <right>" // "all"
-            return Command.spell(name.replacingOccurrences(of: "<down> <up>", with: keys), defs())
+        return argName(d)
+    }
+
+    // The command's argument, its keys spelled: the window's, or vol's, mo's and ms's own.
+    func argName(_ d: CommandDef) -> String? {
+        guard let action = Action(rawValue: d.id), var name = action.argName else { return nil }
+        let all = "<left> <down> <up> <right>"
+        if action == .volume, volumeKeys().count >= 2 {
+            let keys = volumeKeys() == "all" ? all : volumeKeys().map(String.init).joined(separator: " ")
+            name = name.replacingOccurrences(of: "<down> <up>", with: keys)
         }
+        if action == .pointer || action == .pointerStep, pointerKeys().count == 4 {
+            name = name.replacingOccurrences(of: all, with: pointerKeys().map(String.init).joined(separator: " "))
+        }
+        return Command.spell(name, defs())
     }
 
     // Scroll mode: once "s " is typed, a direction key scrolls right away and is never typed,
@@ -196,7 +210,7 @@ final class Palette: ObservableObject {
               Command.lookup(String(head), in: defs())?.id == Action.volume.rawValue else { return nil }
         let rest = s.dropFirst(head.count).trimmingCharacters(in: .whitespaces)
         if rest.isEmpty { return .some(nil) }
-        return Command.volumeParts(rest, defs()) == nil ? .some(rest) : nil // not after set, m or out
+        return volumeParts(rest) == nil ? .some(rest) : nil // not after set, m or out
     }
 
     func volumeKey(_ key: String) -> Bool {
@@ -205,16 +219,7 @@ final class Palette: ObservableObject {
         return true
     }
 
-    // -1 quieter, 1 louder: the two keys set in Settings, else the window's down and up keys.
-    // ↓ and ↑ always work. "all": left and down lower it, up and right raise it.
-    func volumeStep(_ key: String) -> Int? {
-        if volumeKeys() == "all" { return Command.directionSteps(key, defs()).map { Int($0.width - $0.height) } }
-        let own = Array(volumeKeys())
-        if own.count == 2, Command.arrowAction(key) == nil {
-            return key.count == 1 ? own.firstIndex(of: Character(key)).map { $0 == 0 ? -1 : 1 } : nil
-        }
-        return Command.volumeSteps(key, defs())
-    }
+    func volumeStep(_ key: String) -> Int? { Command.volumeSteps(key, defs(), volumeKeys()) }
 
     // Tab mode: once "ts " is typed, left / right go to the previous / next tab right away
     // and are never typed, like scroll mode. Returns false when the key should be typed as usual.
@@ -243,6 +248,8 @@ final class Palette: ObservableObject {
             live(.ctrlKey(k))
         } else if let from = desktopPick ?? desktops.current {
             desktopPick = min(max(from + (k == 124 ? 1 : -1), 1), max(desktops.count, 1))
+        } else if desktops.count > 0 {
+            desktopPick = k == 124 ? 1 : desktops.count // on a full-screen app: no desktop to count from
         }
         return true
     }
@@ -260,7 +267,7 @@ final class Palette: ObservableObject {
 
     func arrowKey(_ key: String) -> Bool {
         guard arrowMode, let dir = Command.direction(key, in: defs()) else { return false }
-        let select = Command.lookup(String(text.dropLast()), in: defs())?.id == Action.select.rawValue
+        let select = text.split(separator: " ").first.flatMap { Command.lookup(String($0), in: defs()) }?.id == Action.select.rawValue
         if select, let keys = Command.selectKeys(dir) { live(.pressKeys(keys)) } else { live(.arrow(dir)) }
         return true
     }
@@ -334,8 +341,9 @@ final class Palette: ObservableObject {
     // Loads the labels when "cl " starts, clicks once a whole label is typed, and drops a key
     // that no label starts with.
     func updateHints() {
-        guard let input = hintInput else { if !hints.isEmpty { hints = [] }; return }
-        if hints.isEmpty {
+        guard let input = hintInput else { hintsLoaded = false; if !hints.isEmpty { hints = [] }; return }
+        if !hintsLoaded {
+            hintsLoaded = true
             hints = Self.labeled(loadHints())
             if hints.isEmpty { return NSSound.beep() }
         }
@@ -347,12 +355,12 @@ final class Palette: ObservableObject {
         }
     }
 
-    // Home-row keys, one each when they're enough, else two. Top to bottom, then left to right.
-    // shortcut: two letters cap it at 81 labels; add a third when windows need more.
+    // Home-row keys, one each when they're enough, else two, or three past 81. Top to bottom, then left to right.
     static let hintKeys = "asdfghjkl".map(String.init)
     static func labeled(_ frames: [CGRect]) -> [Hint] {
         let k = hintKeys
-        let labels = frames.count <= k.count ? k : k.flatMap { a in k.map { a + $0 } }
+        var labels = k
+        while labels.count < frames.count { labels = labels.flatMap { a in k.map { a + $0 } } }
         // Rows within 8 points count as one line, so a row of buttons reads left to right.
         let sorted = frames.sorted { (Int($0.minY / 8), $0.minX) < (Int($1.minY / 8), $1.minX) }
         return zip(labels, sorted).map { Hint(label: $0, frame: $1) }
@@ -372,8 +380,11 @@ final class Palette: ObservableObject {
         guard let head = defs.first(where: { $0.enabled && $0.names.contains(text) }).flatMap({ Action(rawValue: $0.id) }) else { return false }
         // mo and ms may have their own direction keys.
         if head == .hints { return false } // "cl" + h would click label h at once
+        let dir = Command.direction(key, in: defs)
+        let sideways: Set<Action> = [.desktop, .move, .tabs, .copyWord, .cutWord, .deselect] // left and right only
         let isDirection = head == .pointer || head == .pointerStep ? pointerDirection(key) != nil
-            : head == .volume ? volumeStep(key) != nil : Command.direction(key, in: defs) != nil
+            : head == .volume ? volumeStep(key) != nil
+            : sideways.contains(head) ? dir == .left || dir == .right : dir != nil
         guard isDirection, head.argHint != nil, !defs.contains(where: { $0.enabled && $0.names.contains { $0.hasPrefix(text + key) } }) else { return false }
         text += " "
         if !scrollKey(key), !tabKey(key), !desktopKey(key), !arrowKey(key), !pointerKey(key), !volumeKey(key) { text += key }
@@ -382,13 +393,16 @@ final class Palette: ObservableObject {
 
     // Arrow glyphs sit cramped in a monospaced font; put a gap beside each arrow inside a block.
     // A key pressed three or more times in a row shows once with a count ("re kkkkkkk" as k×7),
-    // so the block doesn't stretch across the screen.
-    static func spacedArrows(_ word: String) -> String {
-        var runs: [(Character, Int)] = []
-        for ch in word {
-            if runs.last?.0 == ch { runs[runs.count - 1].1 += 1 } else { runs.append((ch, 1)) }
-        }
-        let shown = runs.map { $0.1 >= 3 ? "\($0.0)×\($0.1)" : String(repeating: $0.0, count: $0.1) }.joined()
+    // so the block doesn't stretch across the screen. Only in words made of directions: "2000" stays.
+    static func spacedArrows(_ text: String, _ defs: [CommandDef] = CommandDef.defaults) -> String {
+        let shown = text.split(separator: " ", omittingEmptySubsequences: false).map { word -> String in
+            guard word.allSatisfy({ Command.direction(String($0), in: defs) != nil }) else { return String(word) }
+            var runs: [(Character, Int)] = []
+            for ch in word {
+                if runs.last?.0 == ch { runs[runs.count - 1].1 += 1 } else { runs.append((ch, 1)) }
+            }
+            return runs.map { $0.1 >= 3 ? "\($0.0)×\($0.1)" : String(repeating: $0.0, count: $0.1) }.joined()
+        }.joined(separator: " ")
         var out = ""
         for ch in shown {
             if let last = out.last,
@@ -418,8 +432,8 @@ final class Palette: ObservableObject {
         guard let head = s.split(separator: " ").first,
               Command.lookup(String(head), in: defs())?.id == Action.volume.rawValue else { return nil }
         let rest = s.dropFirst(head.count).trimmingCharacters(in: .whitespaces)
-        if let p = Command.volumeParts(rest, defs()), p.verb == "out", p.app == nil { return nil } // levels are in the list
-        let app = rest.isEmpty ? nil : Command.volumeParts(rest, defs()).map(\.app)
+        if let p = volumeParts(rest), p.verb == "out", p.app == nil { return nil } // levels are in the list
+        let app = rest.isEmpty ? nil : volumeParts(rest).map(\.app)
             ?? (["set", "out"].contains { $0.hasPrefix(rest) } ? nil : rest)
         return volumeInfo(app)
     }
@@ -438,13 +452,13 @@ final class Palette: ObservableObject {
             let rest = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces)
             if rest.hasPrefix("a ") { // "o a saf": the same as "o saf"
                 let q = rest.dropFirst(2).trimmingCharacters(in: .whitespaces).lowercased()
-                return pool.filter { q.isEmpty || $0.name.lowercased().hasPrefix(q) }
+                return pool.filter { q.isEmpty || $0.name.plain.lowercased().hasPrefix(q) }
             }
         case Action.volume.rawValue:
             let rest = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces)
             // "vol saf": running apps whose name starts with it, without the window preview.
-            guard let p = Command.volumeParts(rest, defs()) else {
-                return rest.isEmpty ? nil : apps.filter { $0.name.lowercased().hasPrefix(rest.lowercased()) }
+            guard let p = volumeParts(rest) else {
+                return rest.isEmpty ? nil : apps.filter { $0.name.plain.lowercased().hasPrefix(rest.lowercased()) }
                     .map { AppItem(name: $0.name, icon: $0.icon) }
             }
             // "vol out " / "vol safari out ": the output devices.
@@ -455,7 +469,7 @@ final class Palette: ObservableObject {
         default: return nil
         }
         let q = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces).lowercased()
-        return pool.filter { q.isEmpty || $0.name.lowercased().hasPrefix(q) }
+        return pool.filter { q.isEmpty || $0.name.plain.lowercased().hasPrefix(q) }
     }
 
     // "o fi report" / "o fo down": the word picking files or folders, and the name typed after it.
@@ -471,7 +485,7 @@ final class Palette: ObservableObject {
 
     // Asks Spotlight again each time the name changes; an answer for an older name is dropped.
     func updateFiles() {
-        guard let o = openFiles, !o.query.isEmpty else { if !files.isEmpty { files = [] }; return }
+        guard let o = openFiles, !o.query.isEmpty else { stopFileSearch(); if !files.isEmpty { files = [] }; return }
         let asked = text
         searchFiles(o.query, o.word == "fo") { [weak self] found in
             guard let self, self.text == asked else { return }
@@ -485,9 +499,10 @@ final class Palette: ObservableObject {
         let s = text.drop { $0 == " " }
         guard let sp = s.firstIndex(of: " "),
               Command.lookup(String(s[..<sp]), in: defs())?.id == Action.focus.rawValue else { return nil }
-        let q = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces).lowercased()
-        if Command.direction(q, in: defs()) != nil { return nil } // "b h": the nearest window that way
-        return windows.filter { q.isEmpty || $0.app.lowercased().hasPrefix(q) || $0.title.lowercased().contains(q) }
+        let typed = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces)
+        if Command.direction(typed, in: defs()) != nil { return nil } // "b h": the nearest window that way; "b H" is a name
+        let q = typed.lowercased()
+        return windows.filter { q.isEmpty || $0.app.plain.lowercased().hasPrefix(q) || $0.title.lowercased().contains(q) }
     }
 
     // Where the highlight starts: on the previous window once "b " is typed, before any name;
@@ -536,10 +551,11 @@ final class Palette: ObservableObject {
     // commands that need an argument get their trigger filled in, the rest run.
     // Shift+Enter does the same but keeps going: the bar comes back for another command.
     func enter(continuing: Bool = false) {
+        let volume = volumeParts(text.split(separator: " ").dropFirst().joined(separator: " ")) // only looked at after vol
         let run = continuing ? submitContinuing : submit
         // "vol saf": Return fills in the highlighted app, ready for h j k l, set, m or out.
         if let list = appMatches, list.indices.contains(selected), let head = text.split(separator: " ").first,
-           Command.lookup(String(head), in: defs())?.id == Action.volume.rawValue, !text.contains(" out") {
+           Command.lookup(String(head), in: defs())?.id == Action.volume.rawValue, volume?.verb != "out" {
             let filled = head + " " + list[selected].name + " "
             if text != filled { text = filled; return }
         }
@@ -548,13 +564,12 @@ final class Palette: ObservableObject {
         if !continuing, tabMode || desktopMode || arrowMode || volumeMode != nil { return cancel() }
         defer { pointerArea = CGRect(x: 0, y: 0, width: 1, height: 1) } // the next "mo " starts from the whole screen
         // Picking from the window grid brings that window forward.
-        if let list = windowMatches, list.indices.contains(selected) { return pickWindow(list[selected]) }
+        if let list = windowMatches, list.indices.contains(selected) { return pickWindow(list[selected], continuing) }
         // Picking from the app list switches to the highlighted app.
         if let list = appMatches, list.indices.contains(selected), let head = text.split(separator: " ").first {
             // "vol [app] out": everything up to "out" stays.
-            if Command.lookup(String(head), in: defs())?.id == Action.volume.rawValue,
-               let out = text.range(of: " out", options: .backwards) {
-                return run(text[..<out.upperBound] + " " + list[selected].name)
+            if Command.lookup(String(head), in: defs())?.id == Action.volume.rawValue, let volume, volume.verb == "out" {
+                return run(([String(head), volume.app, "out", list[selected].name] as [String?]).compactMap { $0 }.joined(separator: " "))
             }
             if let o = openFiles, let path = list[selected].path { return run(head + " " + o.word + " " + path) }
             return run(head + " " + list[selected].name)
@@ -563,7 +578,7 @@ final class Palette: ObservableObject {
         // command, so Esc isn't needed. A mode with nothing typed ("s ", "re ", "cl " or a half-typed
         // label) ends quietly; a slip like "ar i" or "d 0" goes through to beep first.
         let words = text.split(separator: " ")
-        if continuing, text.contains(" "), Command.parse(text, defs()) == nil,
+        if continuing, text.contains(" "), parse(text) == nil,
            let head = words.first.flatMap({ Command.lookup(String($0), in: defs()) }) {
             if words.count > 1, head.id != Action.hints.rawValue { run(text) }
             text = ""
@@ -588,6 +603,7 @@ struct PaletteView: View {
 
     var body: some View {
         let minimal = store.style == .minimal, island = store.style == .island, glow = store.style == .glow
+        let atNotch = island && model.fill == nil
         // The command bar style and the island always sit at the top; glow at the bottom, by its light;
         // minimal uses the chosen position.
         // Picking a window to fill the space left: the bar sits in the middle of that space.
@@ -600,9 +616,10 @@ struct PaletteView: View {
         GeometryReader { g in
             VStack(spacing: 10) {
                 if island {
+                    // Picking a window to fill the space left: key caps, as the bar isn't by the notch.
                     // The hidden field still receives the typing; behind the pill, so the stack's
                     // spacing doesn't push the pill off the top edge.
-                    islandPill.background(field.frame(width: 1, height: 1).opacity(0))
+                    ZStack { if atNotch { islandPill } else { keys } }.background(field.frame(width: 1, height: 1).opacity(0))
                         // Full width, so the pill stays centered under the notch when the desktop
                         // strip or list below widens the stack; only its own width animates.
                         .frame(maxWidth: .infinity)
@@ -631,13 +648,13 @@ struct PaletteView: View {
             .opacity(model.visible ? 1 : 0)
             .scaleEffect(model.visible || reduceMotion ? 1 : 0.97, anchor: alignment.unitPoint)
             .padding(.horizontal, 20).padding(.bottom, 20) // room for the shadow
-            .padding(.top, island ? 0 : 20)
+            .padding(.top, atNotch ? 0 : 20)
             .padding(.top, position == .top && !island ? g.size.height * 0.15 : 0)
             .padding(.bottom, position == .bottom ? g.size.height * 0.08 : 0)
             .frame(width: g.size.width, height: g.size.height, alignment: alignment)
         }
         // The island sits in the strip beside the notch, which SwiftUI otherwise keeps clear.
-        .ignoresSafeArea(edges: island ? .top : [])
+        .ignoresSafeArea(edges: atNotch ? .top : [])
         .onChange(of: model.focusToken) { focused = true }
     }
 
@@ -662,7 +679,7 @@ struct PaletteView: View {
                 case .return where press.modifiers.contains(.shift): model.enter(continuing: true)
                 case .escape: model.escape()
                 case _ where press.modifiers.subtracting(.shift).isEmpty && model.pointerKey(press.characters): break // H J K L nudge
-                case _ where press.modifiers.isEmpty && model.typeDirection(press.characters): break
+                case _ where press.modifiers.subtracting(.shift).isEmpty && model.typeDirection(press.characters): break // Shift types + < >
                 case "u" where press.modifiers.contains(.control): model.text = "" // discard, like a shell
                 case "w" where press.modifiers.contains(.control): model.deleteWord()
                 default: return .ignored
@@ -746,7 +763,7 @@ struct PaletteView: View {
             if model.text.isEmpty {
                 Text("Type a command").foregroundStyle(.white.opacity(0.45))
             } else if !model.shownText.isEmpty {
-                Text(Palette.spacedArrows(model.shownText))
+                Text(Palette.spacedArrows(model.shownText, model.defs()))
                     .font(.system(size: 17, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
             }
@@ -799,7 +816,7 @@ struct PaletteView: View {
                 Group {
                     if stacked, let hint { optionGrid(hint) }
                     else {
-                        Text(hint.map { $0.replacingOccurrences(of: "\n", with: " · ") } ?? Palette.spacedArrows(word))
+                        Text(hint.map { $0.replacingOccurrences(of: "\n", with: " · ") } ?? Palette.spacedArrows(word, model.defs()))
                             .font(hint == nil ? .system(size: 22, weight: .medium, design: .monospaced) : .system(size: 17))
                             .foregroundStyle(hint == nil ? .primary : .secondary)
                     }
@@ -1148,8 +1165,7 @@ struct PaletteView: View {
     }
 
     func row(_ d: CommandDef, selected: Bool, height: CGFloat = 40) -> some View {
-        let a = Action(rawValue: d.id)
-        return HStack(spacing: 16) {
+        HStack(spacing: 16) {
             Image(systemName: d.icon)
                 .font(.system(size: 17))
                 .frame(width: 24)
@@ -1158,9 +1174,9 @@ struct PaletteView: View {
             // What to type: the trigger as a key, then what goes after it.
             HStack(spacing: 6) {
                 KeyCap(d.trigger)
-                if let arg = a?.argName {
+                if let arg = model.argName(d) {
                     // A list row stays one line; the options stack only in the key cap.
-                    Text(Command.spell(arg.replacingOccurrences(of: "\n", with: " · "), model.defs()))
+                    Text(arg.replacingOccurrences(of: "\n", with: " · "))
                         .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -1239,7 +1255,7 @@ struct LayoutPreview: View {
                     .fill(Color.accentColor.opacity(0.18))
                     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.55), lineWidth: 2))
-                    .frame(width: g.size.width * r.width - 16, height: g.size.height * r.height - 16)
+                    .frame(width: max(0, g.size.width * r.width - 16), height: max(0, g.size.height * r.height - 16))
                     .position(x: g.size.width * r.midX, y: g.size.height * r.midY)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
             }

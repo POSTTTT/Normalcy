@@ -148,15 +148,18 @@ enum Command: Equatable {
         }
     }
 
-    static func parse(_ input: String, _ defs: [CommandDef]) -> Command? {
+    // volumeKeys: vol's own keys, as in Settings.
+    static func parse(_ input: String, _ defs: [CommandDef], volumeKeys: String = "") -> Command? {
         let s = input.trimmingCharacters(in: .whitespaces)
         let parts = s.split(separator: " ", maxSplits: 1).map(String.init)
         guard let head = parts.first, let def = lookup(head, in: defs) else { return nil }
         let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         if let k = def.shortcut { return arg.isEmpty ? .keys(k) : nil }
         guard let action = Action(rawValue: def.id) else { return nil }
+        if !arg.isEmpty, action.argHint == nil { return nil } // "h garbage": it takes no argument
         switch action {
         case .open:
+            if input.hasSuffix(" "), ["a", "fi", "fo"].contains(arg) { return nil } // "o fi ": no name yet
             // "o a saf" = "o saf"; "o fi" / "o fo" take the path picked from the list.
             if arg.hasPrefix("a ") { return .open(String(arg.dropFirst(2)).trimmingCharacters(in: .whitespaces)) }
             if arg.hasPrefix("fi ") || arg.hasPrefix("fo ") {
@@ -232,14 +235,14 @@ enum Command: Equatable {
         case .tabs: return nil // tabs switch as keys are pressed; Return only closes the bar
         case .hints: return nil // the labels live in the bar; it clicks once one is typed
         case .volume:
-            guard let p = volumeParts(arg, defs) else { return nil }
+            guard let p = volumeParts(arg, defs, volumeKeys) else { return nil }
             switch p.verb {
             case "set": return Int(p.rest).flatMap { (0...100).contains($0) ? .volume(app: p.app, .set($0)) : nil }
             case "m": return p.rest.isEmpty ? .volume(app: p.app, .mute) : nil
             case "out": return p.rest.isEmpty ? nil : .volume(app: p.app, .output(p.rest))
             default:
                 // Up raises it, down lowers it, one step per key: "vol kk".
-                guard p.rest.isEmpty, let n = volumeSteps(p.verb, defs) else { return nil }
+                guard p.rest.isEmpty, let n = volumeSteps(p.verb, defs, volumeKeys) else { return nil }
                 return .volume(app: p.app, .step(n))
             }
         case .playPause: return arg.isEmpty ? .media(.playPause) : nil
@@ -253,21 +256,32 @@ enum Command: Equatable {
 
     // "vol [app] verb [rest]": the app name is every word before the first verb (set, m, out, or
     // direction keys), so names with spaces work: "vol google chrome set 30".
-    static func volumeParts(_ arg: String, _ defs: [CommandDef]) -> (app: String?, verb: String, rest: String)? {
+    static func volumeParts(_ arg: String, _ defs: [CommandDef], _ keys: String = "") -> (app: String?, verb: String, rest: String)? {
         let words = arg.split(separator: " ").map(String.init)
-        guard let i = words.firstIndex(where: { ["set", "m", "out"].contains($0) || volumeSteps($0, defs) != nil }) else { return nil }
+        guard let i = words.firstIndex(where: { ["set", "m", "out"].contains($0) || volumeSteps($0, defs, keys) != nil }) else { return nil }
         return (i == 0 ? nil : words[..<i].joined(separator: " "), words[i], words[(i + 1)...].joined(separator: " "))
+    }
+
+    // -1 per quieter key, +1 per louder one, summed. nil if empty or anything else is typed.
+    // keys: the two set in Settings, else the window's down and up keys; ↓ and ↑ always work.
+    // "all": left and down lower it, up and right raise it.
+    static func volumeSteps(_ arg: String, _ defs: [CommandDef], _ keys: String = "") -> Int? {
+        if keys == "all" { return directionSteps(arg, defs).map { Int($0.width - $0.height) } }
+        let own = Array(keys)
+        let steps = arg.map { ch -> Int? in
+            if own.count == 2, arrowAction(String(ch)) == nil { return own.firstIndex(of: ch).map { $0 == 0 ? -1 : 1 } }
+            switch direction(String(ch), in: defs) {
+            case .top: return 1
+            case .bottom: return -1
+            default: return nil
+            }
+        }
+        guard !steps.isEmpty, !steps.contains(nil) else { return nil }
+        return steps.compactMap { $0 }.reduce(0, +)
     }
 
     // Each direction key is one step, summed: "ll" = two right, "lj" = one right and one down.
     // nil if empty or anything but a direction is typed.
-    // Down and up keys only (j k, or ↓ ↑): -1 per down, +1 per up. nil if anything else is typed.
-    static func volumeSteps(_ arg: String, _ defs: [CommandDef]) -> Int? {
-        guard let s = directionSteps(arg, defs), s.width == 0,
-              arg.allSatisfy({ [.top, .bottom].contains(direction(String($0), in: defs)) }) else { return nil }
-        return Int(-s.height)
-    }
-
     static func directionSteps(_ arg: String, _ defs: [CommandDef]) -> CGSize? {
         let steps: [Action: CGSize] = [.right: CGSize(width: 1, height: 0), .left: CGSize(width: -1, height: 0),
                                        .bottom: CGSize(width: 0, height: 1), .top: CGSize(width: 0, height: -1)]
@@ -390,14 +404,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         : Bundle.module.url(forResource: "AppIcon", withExtension: "png").flatMap(NSImage.init(contentsOf:))
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        // Never shown (Normalcy has no menu bar), but its shortcuts still work: Cmd+W closes Settings.
-        let windowMenu = NSMenu()
-        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        let item = NSMenuItem()
-        item.submenu = windowMenu
-        let mainMenu = NSMenu()
-        mainMenu.addItem(item)
-        NSApp.mainMenu = mainMenu
+        NSApp.mainMenu = Self.mainMenu()
         // The icon macOS shows for Normalcy, e.g. in alerts and app switchers. Normalcy.app carries
         // its own (scripts/build-app.sh); Bundle.module is only for swift run, and crashes in an .app.
         if let icon = Self.devIcon { NSApp.applicationIconImage = icon }
@@ -426,6 +433,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self?.continuing == true { self?.scheduleRefocus(after: 0.3) }
         }
         snapshotDesktop()
+    }
+
+    // Only shown while Settings is open, but its shortcuts always work: Cmd+W closes Settings,
+    // and Cmd+C / V and the like edit the text in the bar and in Settings.
+    static func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        // macOS shows the bar while Settings is open, and takes the first menu as the app's own.
+        let menus: [(String, [(String, Selector, String)])] = [
+            ("", []),
+            ("Edit", [("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z"), // capital: with Shift
+             ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+             ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")]),
+            ("Window", [("Close", #selector(NSWindow.performClose(_:)), "w"), ("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")]),
+        ]
+        for (title, items) in menus {
+            let menu = NSMenu(title: title), item = NSMenuItem()
+            for (title, action, key) in items { menu.addItem(withTitle: title, action: action, keyEquivalent: key) }
+            item.submenu = menu
+            main.addItem(item)
+        }
+        return main
     }
 
     var thumbWindows: [Int: Set<CGWindowID>] = [:] // space ID -> windows its thumbnail shows
@@ -513,7 +541,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func buildPanel() {
         palette.submit = { [weak self] text in
             guard let self else { return }
-            let cmd = Command.parse(text, palette.defs())
+            let cmd = palette.parse(text)
             let fromBar = panel.isVisible // not `--run` from a script
             hide()
             guard let cmd else { return NSSound.beep() }
@@ -525,7 +553,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if fromBar, case .layout(let f) = cmd { fillAfter(f, placed: placedAX, round: round) }
         }
         palette.submitContinuing = { [weak self] text in
-            guard let self, let cmd = Command.parse(text, palette.defs()) else { return NSSound.beep() }
+            guard let self, let cmd = palette.parse(text) else { return NSSound.beep() }
             // Scrolling and pointing go in small steps, so keep "s " / "mo " ready; the rest starts blank.
             let stepping = switch cmd { case .scroll, .click: true; default: false }
             let again = stepping ? (text.split(separator: " ").first.map(String.init) ?? "") + " " : ""
@@ -589,9 +617,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         palette.loadShots = { [weak self] ids in
             Task { @MainActor in await Snapshot.windows(ids) { self?.palette.windowShots[$0] = $1 } }
         }
-        palette.pickWindow = { [weak self] w in
+        palette.pickWindow = { [weak self] w, keepBar in
             guard let self else { return }
             let fill = palette.fill
+            if keepBar, fill == nil {
+                palette.text = ""
+                fillRound += 1 // as in submitContinuing
+                return focus(w, keepBar: true)
+            }
+            if keepBar { fillKeepsBar = true }
             hide()
             if let fill, let ax = axWindow(w.pid, id: w.id) { place(fill, window: ax) }
             focus(w)
@@ -602,6 +636,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 whenSettled(axWindow(w.pid, id: w.id)) { self.offerFill(round) }
             }
         }
+        // Esc out of the fill picker keeps the bar up: back to its usual place, with every window again.
+        palette.$fill.sink { [weak self] fill in
+            if fill == nil, let self, panel.isVisible { placePanel(); refreshWindows() }
+        }.store(in: &subs)
         panel.contentView = NSHostingView(rootView: PaletteView(model: palette))
         preview.contentView = NSHostingView(rootView: LayoutPreview(model: palette))
         preview.isOpaque = false
@@ -640,10 +678,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         let store = Store.shared
-        store.$hotKey.combineLatest(store.$recordingHotKey).sink { [weak self] key, recording in
+        store.$hotKey.combineLatest(store.$recorder).sink { [weak self] key, recorder in
             guard let self else { return }
             if let hotKey { UnregisterEventHotKey(hotKey); self.hotKey = nil }
-            if recording { return }
+            if recorder != nil { return }
             let status = RegisterEventHotKey(key.keyCode, key.modifiers, EventHotKeyID(signature: OSType(0x4E524D4C), id: 1),
                                              GetApplicationEventTarget(), 0, &hotKey)
             store.hotKeyTaken = status != noErr
@@ -651,6 +689,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func show() {
+        endContinuing()
         fillRound += 1 // the bar opened since: a fill picker still waiting is dropped
         target = NSWorkspace.shared.frontmostApplication
         // Chrome and Electron apps build their accessibility tree only when asked; ask now,
@@ -666,10 +705,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         palette.desktops = Desktops.read()
         loadWallpaper()
         snapshotDesktop()
-        palette.windows = windowItems() // after snapshotDesktop, which updates `seen`
-        palette.previousWindow = previousWindow(in: palette.windows)
+        refreshWindows()
         palette.windowShots = [:]
-        // A screen-tall column; the view places its content inside by style and position.
+        placePanel()
+        panel.makeKeyAndOrderFront(nil)
+        if Store.shared.style == .glow { glowPanel.order(.below, relativeTo: panel.windowNumber) }
+        DispatchQueue.main.async {
+            // A pass later, so it has redrawn without the last command's box; below the bar.
+            self.preview.order(.below, relativeTo: self.panel.windowNumber)
+            self.palette.focusToken += 1
+            withAnimation(.uiEaseOut(0.15)) { self.palette.visible = true }
+        }
+    }
+
+    // After snapshotDesktop, which updates `seen`.
+    func refreshWindows() {
+        palette.windows = windowItems()
+        palette.previousWindow = previousWindow(in: palette.windows)
+        if palette.windowMatches != nil { palette.selected = palette.initialSelection } // "t " typed already: the list moved under it
+    }
+
+    // A screen-tall column; the view places its content inside by style and position.
+    func placePanel() {
         if let screen = NSScreen.main {
             let v = screen.visibleFrame
             // Dynamic Island hangs from the very top, over the menu bar, so the column reaches it.
@@ -680,14 +737,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.setFrame(NSRect(x: v.midX - 300, y: bottom, width: 600, height: top - bottom), display: false)
             preview.setFrame(v, display: false) // same area window commands fill
             glowPanel.setFrame(NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: 220), display: false)
-        }
-        panel.makeKeyAndOrderFront(nil)
-        if Store.shared.style == .glow { glowPanel.order(.below, relativeTo: panel.windowNumber) }
-        DispatchQueue.main.async {
-            // A pass later, so it has redrawn without the last command's box; below the bar.
-            self.preview.order(.below, relativeTo: self.panel.windowNumber)
-            self.palette.focusToken += 1
-            withAnimation(.uiEaseOut(0.15)) { self.palette.visible = true }
         }
     }
 
@@ -746,9 +795,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let v = NSScreen.main?.visibleFrame {
             let area = NSRect(x: v.minX + v.width * rest.minX, y: v.maxY - v.height * rest.maxY,
                               width: v.width * rest.width, height: v.height * rest.height)
-            let w = min(600, area.width)
-            panel.setFrame(NSRect(x: area.midX - w / 2, y: area.minY, width: w, height: area.height), display: true)
+            panel.setFrame(Self.fillPanel(area, in: v), display: true)
         }
+    }
+
+    // Centered on the area but never narrower than the window grid needs, so over a third of the
+    // screen it reaches past the area's sides, kept on screen.
+    static func fillPanel(_ area: NSRect, in screen: NSRect) -> NSRect {
+        let w = min(600, screen.width)
+        return NSRect(x: min(max(area.midX - w / 2, screen.minX), screen.maxX - w), y: area.minY, width: w, height: area.height)
     }
 
     // A window fills that area: it covers most of it and little else, so a big window behind
@@ -760,7 +815,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Closing stays instant: a fading bar would get caught in a desktop switch.
     func hide() {
-        steppedAside = false
+        endContinuing()
         panel.orderOut(nil)
         preview.orderOut(nil)
         glowPanel.orderOut(nil)
@@ -773,6 +828,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     var continuing = false // Shift+Enter ran a command; keep the bar while it runs
     func windowDidResignKey(_ n: Notification) { if !continuing { hide() } }
+
+    // The bar closed or opened afresh: a refocus still waiting from Shift+Enter must not touch it.
+    func endContinuing() {
+        pendingRefocus?.cancel()
+        pendingFocus?.cancel()
+        pendingFocus = nil
+        continuing = false
+        steppedAside = false
+    }
 
     // Back to typing after a Shift+Enter command, against whatever app is now in front.
     // .app bundles in the Applications folders and one folder down (Utilities and the like).
@@ -791,25 +855,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         var seen = Set<String>()
         return paths
-            .map { AppItem(name: fm.displayName(atPath: $0).replacingOccurrences(of: ".app", with: ""), path: $0) }
+            .map { AppItem(name: fm.displayName(atPath: $0).replacingOccurrences(of: ".app", with: "").plain, path: $0) }
             .filter { seen.insert($0.name).inserted }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     // Spotlight: files (or folders) whose name has the text, last used first, up to 30.
-    static var fileQuery: NSMetadataQuery?
+    static var fileSearch: (query: NSMetadataQuery, observer: NSObjectProtocol)?
+    static func stopFileSearch() {
+        guard let s = fileSearch else { return }
+        s.query.stop()
+        NotificationCenter.default.removeObserver(s.observer)
+        fileSearch = nil
+    }
+
     static func searchFiles(_ name: String, folders: Bool, done: @escaping ([AppItem]) -> Void) {
-        fileQuery?.stop()
+        stopFileSearch()
         let q = NSMetadataQuery()
-        fileQuery = q
         let kind = folders ? "kMDItemContentType == 'public.folder'" : "kMDItemContentType != 'public.folder'"
         q.predicate = NSPredicate(format: "kMDItemFSName LIKE[cd] %@ AND " + kind, "*\(name)*")
         q.searchScopes = [NSMetadataQueryLocalComputerScope]
         q.sortDescriptors = [NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false)]
-        var token: NSObjectProtocol?
-        token = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: q, queue: .main) { _ in
-            q.stop()
-            NotificationCenter.default.removeObserver(token!)
+        let observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: q, queue: .main) { _ in
+            stopFileSearch()
             let home = NSHomeDirectory()
             // Inside hidden folders and node_modules: thousands of files nobody opens by name.
             let paths = (0..<q.resultCount).lazy
@@ -821,24 +889,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                detail: dir.hasPrefix(home) ? "~" + dir.dropFirst(home.count) : dir)
             })
         }
+        fileSearch = (q, observer)
         q.start()
     }
 
-    // The apps Cmd+Tab shows: ones with a window showing on this desktop, plus Finder, most
-    // recently used first, then the rest by name.
+    // Every running app with a Dock icon, for "vol": one playing sound may be hidden, minimized or on
+    // another desktop. Most recently used first, then the rest by name.
     func runningApps() -> [AppItem] {
         let rank = { (pid: pid_t) in self.recentApps.firstIndex(of: pid) ?? Int.max }
-        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let withWindow = Set(info.compactMap { w -> pid_t? in
-            guard (w[kCGWindowLayer as String] as? Int) == 0,
-                  let b = w[kCGWindowBounds as String] as? NSDictionary,
-                  let f = CGRect(dictionaryRepresentation: b), f.width > 50, f.height > 50 else { return nil }
-            return w[kCGWindowOwnerPID as String] as? pid_t
-        })
         return NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0 != NSRunningApplication.current }
-            .filter { withWindow.contains($0.processIdentifier) || $0.bundleIdentifier == "com.apple.finder" }
-            .map { AppItem(name: $0.localizedName ?? "", icon: $0.icon, pid: $0.processIdentifier) }
+            .map { AppItem(name: ($0.localizedName ?? "").plain, icon: $0.icon, pid: $0.processIdentifier) }
             .sorted { (rank($0.pid), $0.name.lowercased()) < (rank($1.pid), $1.name.lowercased()) }
     }
 
@@ -856,7 +917,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let group = n.map { "Desktop \($0 + 1)" + (space == desks.currentID ? " · Current" : "") } ?? "Full Screen"
             for w in all[space, default: []] where space == desks.currentID ? w.onScreen : seen.contains(w.id) {
                 guard let app = byPid[w.pid], taken.insert(w.id).inserted else { continue } // a window on all desktops lists once
-                out.append(WindowItem(id: w.id, pid: w.pid, app: app.localizedName ?? "", title: w.title, icon: app.icon, space: space, group: group))
+                out.append(WindowItem(id: w.id, pid: w.pid, app: (app.localizedName ?? "").plain, title: w.title, icon: app.icon, space: space, group: group))
             }
         }
         return out
@@ -874,22 +935,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // "b ": brings that window forward, going to its desktop first when it's on another.
-    func focus(_ w: WindowItem) {
+    // keepBar (Shift+Return): the bar stays up and takes focus back once the window has it.
+    func focus(_ w: WindowItem, keepBar: Bool = false) {
         guard let app = NSRunningApplication(processIdentifier: w.pid) else { return NSSound.beep() }
+        if keepBar {
+            endContinuing() // whatever the last Shift+Return still had waiting
+            continuing = true
+        }
         let raise = { [weak self] in
+            if keepBar { self?.pendingFocus = nil }
             if let ax = self?.axWindow(w.pid, id: w.id) {
                 AXUIElementSetAttributeValue(ax, kAXMainAttribute as CFString, kCFBooleanTrue)
                 AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
             }
             app.unhide()
             app.activate()
+            // A full-screen app's space slides in first; the space-change observer cuts that wait short.
+            if keepBar { self?.scheduleRefocus(after: w.group == "Full Screen" ? 1.5 : 0.3) }
         }
         let desks = Desktops.read()
         // Another app's windows are reachable through Accessibility only on the desktop on screen.
         if w.space != desks.currentID, let n = desks.ids.firstIndex(of: w.space), n < Command.digitKeys.count {
+            let steps = desktopKeys(Command.digitKeys[n]).count
+            let item = DispatchWorkItem(block: raise)
+            if keepBar { pendingFocus = item } // closing the bar cancels it
             run(.ctrlKey(Command.digitKeys[n]))
             // shortcut: fixed wait for the switch to land; lengthen if the window doesn't come forward.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: raise)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4 + Self.switchGap * Double(max(steps - 1, 0)), execute: item)
         } else {
             raise() // full screen, or past desktop 9: activating the app takes macOS to one of its windows
         }
@@ -909,6 +981,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             recentApps.removeAll { $0 == app.processIdentifier }
             recentApps.insert(app.processIdentifier, at: 0)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
+                                                          object: nil, queue: .main) { note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if #available(macOS 14.2, *) { AppRoute.routes.removeValue(forKey: app.processIdentifier)?.stop() }
+        }
     }
 
     // The target window's frame, so resize commands can preview where it will go.
@@ -917,9 +994,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         palette.screen = Self.screenBounds()
     }
 
+    var pendingFocus: DispatchWorkItem? // Shift+Return on a window on another desktop: brings it forward once there
+    var dragging = false // moveWindow is holding the mouse down
+
     var pendingRefocus: DispatchWorkItem?
+    // Not while a window is still on its way: that schedules its own once it's done.
     func scheduleRefocus(after delay: Double) {
         pendingRefocus?.cancel()
+        guard pendingFocus == nil, !dragging else { return }
         let w = DispatchWorkItem { [weak self] in self?.refocus() }
         pendingRefocus = w
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
@@ -937,6 +1019,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         palette.outputs = Self.outputItems()
         palette.desktops = Desktops.read()
         snapshotDesktop() // the command may have changed this desktop
+        refreshWindows()
         panel.makeKeyAndOrderFront(nil)
         palette.focusToken += 1
     }
@@ -955,7 +1038,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .ctrlKey(let key):
             // Let the window server drop the hidden bar before the desktop slides.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self.desktopKeys(key).forEach { self.pressCtrl($0) }
+                self.pressCtrl(self.desktopKeys(key))
             }
         case .moveToDesktop(let key):
             moveWindow(toDesktop: key)
@@ -1118,6 +1201,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // macOS drops a desktop switch that comes right on the heels of another, so they're spaced out.
+    static let switchGap = 0.15
+    func pressCtrl(_ keys: [CGKeyCode]) {
+        for (i, key) in keys.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.switchGap * Double(i)) { self.pressCtrl(key) }
+        }
+    }
+
     @discardableResult
     func pressCtrl(_ key: CGKeyCode) -> Bool {
         // Needs "Switch to Desktop N" / "Move left/right a space" enabled in
@@ -1155,18 +1246,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // title bar, switch desktop, release — macOS carries a dragged window along.
     func moveWindow(toDesktop key: CGKeyCode) {
         let keys = desktopKeys(key)
-        guard AXIsProcessTrusted(), !keys.isEmpty, let w = focusedWindow(), let grab = titleBarPoint(w) else {
+        guard !dragging, AXIsProcessTrusted(), !keys.isEmpty, let w = focusedWindow(), let grab = titleBarPoint(w) else {
             NSSound.beep(); return
         }
+        dragging = true
+        pendingRefocus?.cancel()
         let restore = CGEvent(source: nil)?.location ?? grab
         postMouse(.mouseMoved, grab)
         postMouse(.leftMouseDown, grab)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            keys.forEach { self.pressCtrl($0) }
+            self.pressCtrl(keys)
             // Wait for the space-switch animation(s) before letting go.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + 0.3 * Double(keys.count - 1)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + (0.3 + Self.switchGap) * Double(keys.count - 1)) {
                 self.postMouse(.leftMouseUp, grab)
                 CGWarpMouseCursorPosition(restore)
+                // Runs even if the bar closed meanwhile, so the button never stays down.
+                self.dragging = false
+                if self.continuing { self.scheduleRefocus(after: 0.3) }
             }
         }
     }
@@ -1554,7 +1650,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch cmd {
         case .resize(let n):
             let scale = pow(1 + steps.scale, CGFloat(n))
-            let size = CGSize(width: min(frame.width * scale, bounds.width), height: min(frame.height * scale, bounds.height))
+            // No smaller than 100 points a side, unless it already is.
+            let side = { (now: CGFloat, most: CGFloat) in min(max(now * scale, min(now, 100)), most) }
+            let size = CGSize(width: side(frame.width, bounds.width), height: side(frame.height, bounds.height))
             return CGRect(origin: center(size, in: frame, bounds: bounds), size: size)
         case .resizeEdge(let d):
             // One axis: new (start, end) of the window between the screen's bStart and bEnd.
@@ -1580,13 +1678,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Target rect in AX coordinates (top-left origin of the primary screen).
     func setFrame(_ w: AXUIElement, _ target: CGRect, bounds: CGRect) {
         var origin = target.origin, size = target.size
+        // Size on both sides of the move: too big for the new place, the move would stop short;
+        // too big for the old one, the first resize would.
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
         AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
         AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
         // Fixed-size windows (like many settings windows) ignore the size: center what they kept.
-        guard let actual = axFrame(w)?.size, actual != target.size else { return }
+        guard let actual = axFrame(w)?.size, !Self.sameSize(actual, target.size) else { return }
         var centered = Self.center(actual, in: target, bounds: bounds)
         AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &centered)!)
     }
+
+    // Within a point: windows round fractional sizes, like a third of the screen.
+    static func sameSize(_ a: CGSize, _ b: CGSize) -> Bool { abs(a.width - b.width) <= 1 && abs(a.height - b.height) <= 1 }
 
     // Origin that centers a window of this size in the target, kept on screen when it's bigger.
     static func center(_ size: CGSize, in target: CGRect, bounds: CGRect) -> CGPoint {
@@ -2149,6 +2253,7 @@ enum Main {
         // move around the grid and Enter switches to the highlighted window.
         let ap = Palette()
         ap.defs = { d }
+        ap.volumeKeys = { "" }
         ap.apps = ["Discord", "Safari", "Safari Technology Preview", "Slack"].map { AppItem(name: $0) }
         ap.windows = [WindowItem(id: 1, pid: 1, app: "Discord", group: "Desktop 1"),
                       WindowItem(id: 2, pid: 2, app: "Safari", title: "Apple", group: "Desktop 1"),
@@ -2156,7 +2261,7 @@ enum Main {
                       WindowItem(id: 4, pid: 3, app: "Slack", group: "Full Screen")]
         var picked: String?, pickedWindow: CGWindowID?
         ap.submit = { picked = $0 }
-        ap.pickWindow = { pickedWindow = $0.id }
+        ap.pickWindow = { w, _ in pickedWindow = w.id }
         ap.text = "t "
         precondition(ap.windowMatches?.count == 4 && ap.appMatches == nil)
         precondition(Palette.gridRows(ap.windowMatches!) == [[0, 1], [2], [3]])
@@ -2255,6 +2360,185 @@ enum Main {
         precondition(closed)
         // Every default trigger is unique.
         precondition(Set(d.map(\.trigger)).count == d.count)
+        regressionTest()
         print("selftest ok")
+    }
+
+    // One check or more per bug fixed, so none comes back.
+    static func regressionTest() {
+        let d = CommandDef.defaults
+        func palette(_ text: String = "") -> Palette {
+            let p = Palette()
+            p.defs = { d }
+            p.volumeKeys = { "" }
+            p.pointerKeys = { "" }
+            p.text = text
+            return p
+        }
+        // Apps whose names start with an invisible mark.
+        var ran: [String] = [], sent: [Command] = []
+        let v = palette()
+        v.submit = { ran.append($0) }
+        v.live = { sent.append($0) }
+        v.apps = ["\u{200E}WhatsApp", "Microsoft Outlook", "Outlook"].map { AppItem(name: $0) }
+        v.windows = [WindowItem(id: 1, pid: 1, app: "\u{200E}WhatsApp", group: "Desktop 1"), WindowItem(id: 2, pid: 2, app: "Keynote", group: "Desktop 1")]
+        v.installed = v.apps
+        for t in ["vol wh", "o wh", "o a wh"] { v.text = t; precondition(v.appMatches?.count == 1, t) }
+        v.text = "t wh"
+        precondition(v.windowMatches?.map(\.id) == [1])
+        // An app starting with "out" is filled in, not taken for "vol out".
+        v.text = "vol outl"
+        v.enter()
+        precondition(v.text == "vol Outlook " && ran.isEmpty, "vol outl")
+        // A capital is a name, even of a direction key, and keeps the fill picker going.
+        v.text = "t "
+        v.fill = CGRect(x: 0, y: 0, width: 0.5, height: 1)
+        v.text = "t K"
+        precondition(v.windowMatches?.map(\.id) == [2] && v.fill != nil, "t K")
+        // Picking a desktop from a full-screen app, which has no desktop number.
+        for (key, n) in [("l", 1), ("h", 3)] {
+            let p = palette("d ")
+            p.desktopInstant = { false }
+            p.desktops = Desktops(ids: [10, 20, 30], currentID: 99)
+            precondition(p.desktopKey(key) && p.desktopTarget == n, "full-screen d " + key)
+        }
+        // mo and ms name their own keys.
+        let own = palette("mo ")
+        own.pointerKeys = { "aswd" }
+        precondition(own.argPlaceholder?.hasPrefix("a s w d  move") == true, "mo hint")
+        // Commands without an argument refuse one.
+        for a in Action.allCases where a.argHint == nil {
+            precondition(Command.parse(a.defaultTrigger, d) != nil && Command.parse(a.defaultTrigger + " xyz", d) == nil, a.rawValue)
+        }
+        for t in ["o fi ", "o fo ", "o a "] { precondition(Command.parse(t, d) == nil, t) }
+        precondition(Command.parse("o fi", d) == .open("fi"))
+        // A second space after "se".
+        v.text = "se  "
+        precondition(v.arrowKey("l") && sent.last == .pressKeys(Command.selectKeys(.right)!), "se with two spaces")
+        // Up and down aren't added to commands that only go sideways.
+        for t in ["d", "mwd", "ts", "cpw", "cuw", "ds"] {
+            v.text = t
+            precondition(!v.typeDirection("j") && v.text == t, t + " + j")
+        }
+        // Shrinking stops at 100 points.
+        let small = App.resized(CGRect(x: 0, y: 0, width: 105, height: 300), .resize(-1), bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000), steps: ResizeSteps())!
+        precondition(small.width == 100 && small.height < 300, "shrink")
+        // "cl " reads the window once, also with nothing to label, and labels more than 81.
+        var loads = 0
+        let c = palette()
+        c.loadHints = { loads += 1; return [] }
+        for t in ["cl ", "cl a", "cl as"] { c.text = t }
+        precondition(loads == 1, "cl loads")
+        c.text = ""
+        c.text = "cl "
+        precondition(loads == 2, "cl reloads")
+        let labels = Palette.labeled((0..<200).map { CGRect(x: CGFloat($0), y: 0, width: 1, height: 1) }).map(\.label)
+        precondition(Set(labels).count == 200 && labels.allSatisfy { $0.count == 3 }, "cl labels")
+        // Only words made of directions are shortened.
+        for t in ["2000", "www.apple.com"] { precondition(Palette.spacedArrows(t) == t, t) }
+        precondition(Palette.spacedArrows("mt hhh") == "mt h×3")
+        // Arrows and corners still find their command after a space.
+        for (t, id) in [("← ", "left"), ("kh ", "topLeft")] { precondition(palette(t).matches.map(\.id) == [id], t) }
+        // Prereleases come before their release.
+        precondition(!Updater.isNewer("0.9.0-beta.1", than: "0.9.0"), "beta")
+        precondition(Updater.isNewer("0.9.0", than: "0.9.0-beta.1") && Updater.isNewer("0.9.0-beta.10", than: "0.9.0-beta.2")
+                     && Updater.isNewer("0.9.0-beta.1", than: "0.8.0"), "beta order")
+        func release(_ page: String, _ zip: String) -> Data {
+            Data(#"{"tag_name":"v1.0.0","html_url":"\#(page)","assets":[{"name":"Normalcy-1.0.0.zip","browser_download_url":"\#(zip)"}]}"#.utf8)
+        }
+        let ours = "https://github.com/POSTTTT/Normalcy/releases/x"
+        precondition(Updater.parse(release(ours, ours)) != nil)
+        for bad in ["file:///Applications", "http://github.com/POSTTTT/Normalcy/x", "https://github.com/evil/Normalcy/x"] {
+            precondition(Updater.parse(release(bad, ours)) == nil && Updater.parse(release(ours, bad)) == nil, bad)
+        }
+        // NEW API
+        precondition(App.match("whats", in: ["Safari", "\u{200E}WhatsApp"]) == 1 && App.match("safari", in: ["Safari Technology Preview", "Safari"]) == 1)
+        // Direction keys set one at a time swap instead of doubling up.
+        var keys = d
+        for (a, k) in [(Action.left, "j"), (.bottom, "K"), (.top, "i"), (.right, "l")] { keys = CommandDef.setDirection(a, to: k, in: keys) }
+        precondition(keys == CommandDef.setDirections(["j", "k", "i", "l"], in: d))
+        // vol's own keys work on Return too, and Shift's.
+        precondition(Command.parse("vol ==", d, volumeKeys: "-=") == .volume(app: nil, .step(2)))
+        precondition(Command.parse("vol l", d, volumeKeys: "all") == .volume(app: nil, .step(1)))
+        v.volumeKeys = { "<>" }
+        v.text = "vol"
+        precondition(v.typeDirection(">") && sent.last == .volume(app: nil, .step(1)))
+        // Shift+Return in the window grid asks to keep the bar.
+        var kept: [Bool] = []
+        v.pickWindow = { kept.append($1) }
+        for c in [true, false] { v.text = "t key"; v.enter(continuing: c) }
+        precondition(kept == [true, false])
+        // The file search stops once no file is being looked for, or the bar closes (clearing the text).
+        var searching = false
+        v.searchFiles = { _, _, _ in searching = true }
+        v.stopFileSearch = { searching = false }
+        for t in ["o fi ", "o saf", ""] {
+            v.text = "o fi r"
+            precondition(searching)
+            v.text = t
+            precondition(!searching)
+        }
+        App.searchFiles("normalcy-selftest", folders: false) { _ in }
+        App.searchFiles("normalcy-selftest", folders: true) { _ in }
+        App.stopFileSearch()
+        precondition(App.fileSearch == nil)
+        // One app's volume: 0 keeps it muted, anything else unmutes, and steps reach exactly 0.
+        var level = AppLevel()
+        for _ in 0..<20 { level.apply(.step(-1)) }
+        precondition(level.gain == 0)
+        level.apply(.mute)
+        level.apply(.step(-1))
+        level.apply(.set(0))
+        precondition(level.muted && level.heard == 0)
+        level.apply(.step(1))
+        precondition(!level.muted && level.heard == 0.05)
+        // The fill picker's panel stays wide enough for the grid, and on screen.
+        let mac = NSRect(x: 0, y: 0, width: 1440, height: 800)
+        precondition(App.fillPanel(NSRect(x: 0, y: 0, width: 480, height: 800), in: mac).minX == 0)
+        precondition(App.fillPanel(NSRect(x: 960, y: 0, width: 480, height: 800), in: mac) == NSRect(x: 840, y: 0, width: 600, height: 800))
+        precondition(App.sameSize(CGSize(width: 480, height: 800), CGSize(width: 480.33, height: 800)) && !App.sameSize(.zero, CGSize(width: 2, height: 0)))
+        precondition(App.mainMenu().items.map { $0.submenu?.title } == ["", "Edit", "Window"])
+        let shortcuts = App.mainMenu().items.flatMap { $0.submenu?.items ?? [] }.map(\.keyEquivalent)
+        precondition(Set(shortcuts) == ["z", "Z", "x", "c", "v", "a", "w", "m"])
+        // Starting a second shortcut recorder ends the first, whose button can't stop the second.
+        let store = Store.shared, one = UUID(), two = UUID()
+        store.startRecording(one) { _ in }
+        store.startRecording(two) { _ in }
+        store.stopRecording(one)
+        precondition(store.recorder == two)
+        store.stopRecording(two)
+        precondition(store.recorder == nil)
+        // An update's folder goes, whether it worked or not.
+        let fm = FileManager.default, tmp = fm.temporaryDirectory
+        let dir = tmp.appendingPathComponent("NormalcySelftest-\(UUID().uuidString)"), from = dir.appendingPathComponent("new")
+        try! fm.createDirectory(at: from, withIntermediateDirectories: true)
+        try! Data("old".utf8).write(to: dir.appendingPathComponent("app"))
+        try! Data("new".utf8).write(to: from.appendingPathComponent("app"))
+        try! Updater.replace(dir.appendingPathComponent("app"), with: from.appendingPathComponent("app"))
+        precondition(try! String(contentsOf: dir.appendingPathComponent("app"), encoding: .utf8) == "new" && !fm.fileExists(atPath: from.path))
+        let zip = dir.appendingPathComponent("other.zip")
+        try! Process.run(URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-c", "-k", dir.appendingPathComponent("app").path, zip.path]).waitUntilExit()
+        let folders = { Set(try! fm.contentsOfDirectory(atPath: tmp.path).filter { $0.hasPrefix("NormalcyUpdate-") }) }
+        let before = folders()
+        precondition((try? Updater.unpack(zip, Updater.Release(version: "1", zip: zip, page: zip))) == nil && folders() == before)
+        try! fm.removeItem(at: dir)
+        // Closing the bar drops a refocus still waiting from Shift+Return.
+        _ = NSApplication.shared
+        app.continuing = true
+        app.scheduleRefocus(after: 60)
+        app.hide()
+        precondition(!app.continuing && app.pendingRefocus?.isCancelled == true)
+        // Nor does the bar take focus back while a window is still being dragged or brought forward.
+        app.pendingRefocus = nil
+        app.dragging = true
+        app.scheduleRefocus(after: 60)
+        precondition(app.pendingRefocus == nil)
+        app.dragging = false
+        let raise = DispatchWorkItem {}
+        app.pendingFocus = raise
+        app.scheduleRefocus(after: 60)
+        precondition(app.pendingRefocus == nil)
+        app.hide()
+        precondition(raise.isCancelled && app.pendingFocus == nil)
     }
 }

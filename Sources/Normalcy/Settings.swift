@@ -282,6 +282,16 @@ struct CommandDef: Codable, Identifiable, Equatable {
 
     static let defaults = Action.allCases.map { CommandDef(id: $0.rawValue, trigger: $0.defaultTrigger) }
 
+    // One direction key changed. A key another direction has swaps with it, so no two are ever the same.
+    static func setDirection(_ a: Action, to key: String, in defs: [CommandDef]) -> [CommandDef] {
+        let k = key.lowercased()
+        var keys = Action.directions.map { a in defs.first { $0.id == a.rawValue }?.trigger ?? "" }
+        guard k.count == 1, k != " ", let i = Action.directions.firstIndex(of: a), keys[i] != k else { return defs }
+        if let other = keys.firstIndex(of: k) { keys[other] = keys[i] }
+        keys[i] = k
+        return setDirections(keys, in: defs)
+    }
+
     // Sets the direction keys (left, down, up, right) and renames them inside the thirds and
     // quarters triggers, all at once so swaps like h j k l -> j k i l don't collide.
     static func setDirections(_ keys: [String], in defs: [CommandDef]) -> [CommandDef] {
@@ -450,7 +460,28 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(resizeNeighbors, forKey: "resizeNeighbors") }
     }
     var resizeSteps: ResizeSteps { ResizeSteps(scale: CGFloat(growPercent) / 100, edge: CGFloat(edgePercent) / 100) }
-    @Published var recordingHotKey = false // the shortcut is paused while a new one is typed
+    @Published private(set) var recorder: UUID? // the button recording a shortcut; the bar's own is paused meanwhile
+    private var recordMonitor: Any?
+
+    // One at a time: starting a second recorder ends the first. Esc cancels.
+    func startRecording(_ id: UUID, done: @escaping (HotKey) -> Void) {
+        stopRecording()
+        recorder = id
+        recordMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if e.keyCode == UInt16(kVK_Escape) { self?.stopRecording() }
+            else if let k = HotKey(event: e) { done(k); self?.stopRecording() }
+            return nil // swallow keys while recording
+        }
+    }
+
+    // With an id, only if that button is the one recording.
+    func stopRecording(_ id: UUID? = nil) {
+        guard recorder != nil, id == nil || id == recorder else { return }
+        if let recordMonitor { NSEvent.removeMonitor(recordMonitor) }
+        recordMonitor = nil
+        recorder = nil
+    }
+
     @Published var hotKeyTaken = false // registering failed: another app holds this shortcut
 
     @Published var defs: [CommandDef] {
@@ -491,10 +522,7 @@ final class Store: ObservableObject {
     // One direction key as a text field binding; keeps the last typed character.
     func directionKey(_ a: Action) -> Binding<String> {
         Binding(get: { self.defs.first { $0.id == a.rawValue }?.trigger ?? "" }, set: { v in
-            guard let k = v.last.map(String.init), k != " ", let i = Action.directions.firstIndex(of: a) else { return }
-            var keys = Action.directions.map { a in self.defs.first { $0.id == a.rawValue }?.trigger ?? "" }
-            keys[i] = k
-            self.defs = CommandDef.setDirections(keys, in: self.defs)
+            if let k = v.last { self.defs = CommandDef.setDirection(a, to: String(k), in: self.defs) }
         })
     }
 
@@ -1076,27 +1104,15 @@ struct AppShortcutRow: View {
 struct KeyRecorder: View {
     @Binding var key: HotKey?
     @ObservedObject var store = Store.shared
-    @State private var monitor: Any?
+    @State private var id = UUID()
 
     var body: some View {
-        Button(monitor != nil ? "Type shortcut…" : key.map { HotKey.display($0.label, symbols: store.keySymbols) } ?? "Record") { monitor != nil ? stop() : start() }
-            .font(.system(.body, design: .monospaced))
-            .onDisappear(perform: stop)
-    }
-
-    func start() {
-        Store.shared.recordingHotKey = true // so pressing the bar's own shortcut records it instead of opening the bar
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            if e.keyCode == UInt16(kVK_Escape) { stop() }
-            else if let k = HotKey(event: e) { key = k; stop() }
-            return nil // swallow keys while recording
+        let recording = store.recorder == id
+        Button(recording ? "Type shortcut…" : key.map { HotKey.display($0.label, symbols: store.keySymbols) } ?? "Record") {
+            recording ? store.stopRecording(id) : store.startRecording(id) { key = $0 }
         }
-    }
-
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        Store.shared.recordingHotKey = false
+        .font(.system(.body, design: .monospaced))
+        .onDisappear { store.stopRecording(id) }
     }
 }
 
@@ -1171,34 +1187,20 @@ extension View {
 // Click, then press the new shortcut. Esc cancels.
 struct ShortcutRecorder: View {
     @ObservedObject var store = Store.shared
-    @State private var monitor: Any?
+    @State private var id = UUID()
 
     var body: some View {
+        let recording = store.recorder == id
         HStack {
-            if store.hotKey != .standard, !store.recordingHotKey {
+            if store.hotKey != .standard, !recording {
                 Button("Reset") { store.hotKey = .standard }
             }
-            Button(store.recordingHotKey ? "Type shortcut…" : HotKey.display(store.hotKey.label, symbols: store.keySymbols)) {
-                store.recordingHotKey ? stop() : start()
+            Button(recording ? "Type shortcut…" : HotKey.display(store.hotKey.label, symbols: store.keySymbols)) {
+                recording ? store.stopRecording(id) : store.startRecording(id) { store.hotKey = $0 }
             }
             .font(.system(.body, design: .monospaced))
         }
-        .onDisappear(perform: stop)
-    }
-
-    func start() {
-        store.recordingHotKey = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            if e.keyCode == UInt16(kVK_Escape) { stop() }
-            else if let k = HotKey(event: e) { store.hotKey = k; stop() }
-            return nil // swallow keys while recording
-        }
-    }
-
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        store.recordingHotKey = false
+        .onDisappear { store.stopRecording(id) }
     }
 }
 

@@ -659,7 +659,7 @@ function ptrKey(e) {
       ring(); hits++; extraKeys += Math.max(0, used - par);
       newTarget();
     } else {
-      misses++; area = fullArea();
+      misses++; area = fullArea(); ptr = { x: 0.5, y: 0.5 }; moved = false;
       screenEl.classList.remove("shake"); void screenEl.offsetWidth; screenEl.classList.add("shake");
       layoutPointer(); renderPtrStats();
     }

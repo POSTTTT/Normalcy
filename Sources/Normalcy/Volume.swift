@@ -1,6 +1,7 @@
 import AppKit
 import AudioToolbox
 import CoreAudio
+import os
 
 // What "vol" does: to the whole Mac, or with an app name, to that app only.
 enum VolumeChange: Equatable {
@@ -107,22 +108,39 @@ enum Volume {
     static func percent(_ v: Float) -> String { "\(Int((v * 100).rounded()))%" }
 }
 
+// One app's own volume.
+struct AppLevel {
+    var gain: Float = 1
+    var muted = false
+    var heard: Float { muted ? 0 : gain }
+
+    // Any volume but 0 unmutes, like the volume keys.
+    mutating func apply(_ change: VolumeChange) {
+        switch change {
+        case .set(let n): gain = Float(n) / 100
+        // Whole percents, so steps down end at exactly 0.
+        case .step(let n): gain = min(max(((gain + Volume.step * Float(n)) * 100).rounded() / 100, 0), 1)
+        case .mute: muted.toggle(); return
+        case .output: return
+        }
+        if gain > 0 { muted = false }
+    }
+}
+
 // One app's sound, taken off its usual path by a process tap and played on to a device with
-// its own volume. Lasts until Normalcy quits; then the app plays as it did before.
+// its own volume. Lasts until that app or Normalcy quits; then the app plays as it did before.
 // shortcut: only the app's processes playing sound when the route is made are tapped (a browser tab
 // started later isn't); run the command again to pick it up.
 @available(macOS 14.2, *)
 final class AppRoute {
     let tap: AudioObjectID, agg: AudioObjectID, proc: AudioDeviceIOProcID
     let deviceUID: String? // nil: plays on the default output, moving with "vol out"
-    // Read on the audio thread; a stale value for one buffer does no harm.
-    var gain: Float = 1
-    var muted = false
+    let level: OSAllocatedUnfairLock<AppLevel> // also read on the audio thread
 
     static var routes: [pid_t: AppRoute] = [:]
 
-    init(tap: AudioObjectID, agg: AudioObjectID, proc: AudioDeviceIOProcID, deviceUID: String?) {
-        (self.tap, self.agg, self.proc, self.deviceUID) = (tap, agg, proc, deviceUID)
+    init(tap: AudioObjectID, agg: AudioObjectID, proc: AudioDeviceIOProcID, deviceUID: String?, level: OSAllocatedUnfairLock<AppLevel>) {
+        (self.tap, self.agg, self.proc, self.deviceUID, self.level) = (tap, agg, proc, deviceUID, level)
     }
 
     func stop() {
@@ -139,9 +157,7 @@ final class AppRoute {
         if let r = routes[pid], r.deviceUID == uid, !rebuild { return r }
         let old = routes.removeValue(forKey: pid)
         old?.stop()
-        guard let r = make(app, uid) else { return nil }
-        r.gain = old?.gain ?? 1
-        r.muted = old?.muted ?? false
+        guard let r = make(app, uid, old?.level ?? OSAllocatedUnfairLock(initialState: AppLevel())) else { return nil }
         routes[pid] = r
         return r
     }
@@ -175,7 +191,7 @@ final class AppRoute {
         }
     }
 
-    static func make(_ app: NSRunningApplication, _ uid: String?) -> AppRoute? {
+    static func make(_ app: NSRunningApplication, _ uid: String?, _ level: OSAllocatedUnfairLock<AppLevel>) -> AppRoute? {
         let objs = processObjects(app)
         guard !objs.isEmpty, let out = uid ?? Volume.defaultOutput?.uid else { return nil }
         let desc = CATapDescription(stereoMixdownOfProcesses: objs)
@@ -199,19 +215,19 @@ final class AppRoute {
             AudioHardwareDestroyProcessTap(tap)
             return nil
         }
-        var box: AppRoute?
+        var gain = level.withLock { $0.heard } // from here on only touched on the audio thread
         var proc: AudioDeviceIOProcID?
         let status = AudioDeviceCreateIOProcIDWithBlock(&proc, aggID, nil) { _, input, _, output, _ in
-            guard let r = box else { return }
-            copy(input, output, gain: r.muted ? 0 : r.gain)
+            // Never waits: if the volume is being changed right now, this buffer keeps the last one.
+            if let now = level.withLockIfAvailable({ $0.heard }) { gain = now }
+            copy(input, output, gain: gain)
         }
         guard status == noErr, let proc else {
             AudioHardwareDestroyAggregateDevice(aggID)
             AudioHardwareDestroyProcessTap(tap)
             return nil
         }
-        let r = AppRoute(tap: tap, agg: aggID, proc: proc, deviceUID: uid)
-        box = r
+        let r = AppRoute(tap: tap, agg: aggID, proc: proc, deviceUID: uid, level: level)
         guard AudioDeviceStart(aggID, proc) == noErr else { r.stop(); return nil }
         return r
     }
@@ -241,12 +257,25 @@ final class AppRoute {
     }
 }
 
+extension String {
+    // An app's name without the invisible marks some start with ("\u{200E}WhatsApp"), so typing it matches.
+    // Joiners stay: they hold emoji together.
+    var plain: String {
+        String(String.UnicodeScalarView(unicodeScalars.filter { $0.properties.generalCategory != .format || $0.properties.isJoinControl }))
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
 extension App {
-    // An exact name wins, so "Safari" never lands on "Safari Technology Preview".
     static func runningApp(_ q: String) -> NSRunningApplication? {
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        let name = { (a: NSRunningApplication) in (a.localizedName ?? "").lowercased() }
-        return apps.first { name($0) == q.lowercased() } ?? apps.first { name($0).hasPrefix(q.lowercased()) }
+        return match(q, in: apps.map { $0.localizedName ?? "" }).map { apps[$0] }
+    }
+
+    // An exact name wins, so "Safari" never lands on "Safari Technology Preview".
+    static func match(_ q: String, in names: [String]) -> Int? {
+        let names = names.map { $0.plain.lowercased() }, q = q.plain.lowercased()
+        return names.firstIndex(of: q) ?? names.firstIndex { $0.hasPrefix(q) }
     }
 
     // An app not yet adjusted plays at 100%.
@@ -254,7 +283,7 @@ extension App {
         if let q {
             guard let app = runningApp(q) else { return nil }
             var info = VolumeInfo(title: app.localizedName ?? q, level: 1, muted: false)
-            if #available(macOS 14.2, *), let r = AppRoute.routes[app.processIdentifier] { (info.level, info.muted) = (r.gain, r.muted) }
+            if #available(macOS 14.2, *), let r = AppRoute.routes[app.processIdentifier] { (info.level, info.muted) = r.level.withLock { ($0.gain, $0.muted) } }
             return info
         }
         return Volume.defaultOutput.map { VolumeInfo(title: $0.name, level: Volume.level($0), muted: Volume.muted($0)) }
@@ -319,13 +348,8 @@ extension App {
             return volumeNote("\(name): \(d.name)")
         }
         guard let r = AppRoute.existing(app) else { return showToast("\(name) isn't playing sound") }
-        switch change {
-        case .set(let n): r.gain = Float(n) / 100; r.muted = false
-        case .step(let n): r.gain = min(max(r.gain + Volume.step * Float(n), 0), 1); r.muted = false
-        case .mute: r.muted.toggle()
-        case .output: break
-        }
-        volumeNote(r.muted ? "\(name) muted" : "\(name) \(Volume.percent(r.gain))")
+        let now = r.level.withLock { $0.apply(change); return $0 }
+        volumeNote(now.muted ? "\(name) muted" : "\(name) \(Volume.percent(now.gain))")
     }
 }
 

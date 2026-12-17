@@ -157,9 +157,12 @@ final class AppRoute {
         if let r = routes[pid], r.deviceUID == uid, !rebuild { return r }
         let old = routes.removeValue(forKey: pid)
         old?.stop()
-        guard let r = make(app, uid, old?.level ?? OSAllocatedUnfairLock(initialState: AppLevel())) else { return nil }
+        let level = old?.level ?? OSAllocatedUnfairLock(initialState: AppLevel())
+        // Two taps on one app would play it twice, so the old route goes first. If the new one
+        // can't be made, the old one is made again so the app keeps its volume and mute.
+        guard let r = make(app, uid, level) ?? old.flatMap({ make(app, $0.deviceUID, level) }) else { return nil }
         routes[pid] = r
-        return r
+        return r.deviceUID == uid ? r : nil
     }
 
     static func existing(_ app: NSRunningApplication) -> AppRoute? {

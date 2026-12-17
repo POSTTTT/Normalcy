@@ -19,15 +19,15 @@ then `h` gives `d h`.
 | Trigger | Command | Input | What it does |
 | --- | --- | --- | --- |
 | `o` | Open App | an app name | Opens the app. The list shows installed apps as you type: `o saf` |
-| `t` | Switch to App | an app name or window title, or a direction | Shows every window on every desktop as a picture, under its desktop. Type to narrow it by app name or window title: `t saf`, `t github`. Arrows, or `h` `j` `k` `l` before you type a name, move the highlight; Return goes to that window, switching desktops if needed. `t` then a direction key (no space typed) still switches to the nearest window that way: `t l` |
+| `t` | Switch to App | an app name or window title, or a direction | Shows every window on every desktop as a picture, under its desktop. Type to narrow it by app name, window title or both: `t saf`, `t github`, `t saf docs`. Arrows, or `h` `j` `k` `l` before you type a name, move the highlight; Return goes to that window, switching desktops if needed. `t` then a direction key (no space typed) still switches to the nearest window that way: `t l` |
 
 ## Desktops and tabs
 
 | Trigger | Command | Input | What it does |
 | --- | --- | --- | --- |
 | `d` | Go to Desktop | `1`–`9`, or `h` `l` as you press them | Goes to that desktop: `d 2`. Then `l` / → goes one desktop right and `h` / ← one left, as you press them, with the bar staying up. Return or Esc closes the bar. Set Settings › Commands › Desktops & Tabs to *Pick, then Return* and `h` `l` move the highlight in the desktop strip instead; Return goes there |
-| `mwd` | Move Window to Desktop | `1`–`9`, `h` or `l` | Takes the front window to that desktop: `mwd 3`, `mwd h` |
-| `mt` | Move Tab to New Window | optional: a window position | Moves the current tab out into its own window. Add a position to place it: `mt h` (left half), `mt ll`, `mt hk`, `mt f` |
+| `mwd` | Move Window to Desktop | `1`–`9`, `h` or `l` | Takes the front window to that desktop: `mwd 3`, `mwd h`. If it leaves part of that desktop empty, offers that space to the windows there, as after `h` |
+| `mt` | Move Tab to New Window | optional: a window position | Moves the current tab out into its own window. Add a position to place it: `mt h` (left half), `mt ll`, `mt hk`, `mt f`. If the window leaves part of the screen empty, offers that space to the other windows, the one the tab came from among them |
 | `nt` | New Tab | none | Opens a new tab in the front app (presses Cmd+T) |
 | `ct` | Close Tab | none | Closes the current tab in the front app (presses Cmd+W) |
 | `tn` | Next Tab | none | Shows the next tab in the front app (presses Cmd+Shift+]) |
@@ -71,6 +71,8 @@ While you type `vol`, the bar shows the current volume of the output device, or 
 
 These take no input.
 
+When a command leaves part of the screen empty, the bar opens in that space, headed by its name, such as **Fill Right Half**, and lists the other windows on this desktop, each window of an app on its own. The highlighted one shows faintly where it would go. Type to narrow the list by app name, window title or both (`saf docs`), pick one with Return, or press **Esc** to skip (with a name typed, Esc clears it first). With only one window listed, `h` `j` `k` `l` are typed as its name.
+
 | Trigger | Command | What it does |
 | --- | --- | --- |
 | `h` `l` `k` `j` | Left, Right, Top, Bottom Half | Fills that half of the screen, then, unless a window is already there, lists the other windows on this desktop: pick one to fill the other half, or **Esc** to skip |
@@ -86,7 +88,7 @@ These take no input.
 | --- | --- | --- | --- |
 | `+` | Make Bigger | none | Grows the window around its center, 10% by default |
 | `-` | Make Smaller | none | Shrinks it the same way |
-| `re` | Resize by Direction | one or more directions | Moves the window's free edge that way, one step per key: `re ll`. The free edge is the right or bottom edge, or the left or top edge of a window against the right or bottom of the screen. A full-screen window gives up the edge on the side you type away from. The window beside it makes room |
+| `re` | Resize by Direction | one or more directions | Moves the window's free edge that way, one step per key: `re ll`. The free edge is the right or bottom edge, or the left or top edge of a window against the right or bottom of the screen. A full-screen window gives up the edge on the side you type away from. The window beside it makes room. With none there and a quarter of the screen or more left, offers that space to the other windows |
 
 Step sizes for `+` `-` and `re` are in Settings › Windows.
 
@@ -113,7 +115,7 @@ Both modes move the pointer as you press keys, with no Return needed. Uppercase
 | `ms` | Pointer by Steps | directions | Each key moves the pointer one step, 50 points by default |
 | `cl` | Click by Label | a label | Puts a letter label on every button, link, field and row in the front window. Type a label and it clicks there, no Return needed: `cl a`, `cl sd`. `r` first right-clicks, `2` first double-clicks: `cl ra` |
 
-The step size, whether `mo` shows its box, and the pointer's own direction keys (say W A S D, while windows keep H J K L) are in Settings › Commands › Pointer.
+The step size, whether `mo` shows its box, and the pointer's own direction keys (say I J K L, while windows keep H J K L) are in Settings › Commands › Pointer.
 
 ## App shortcuts
 

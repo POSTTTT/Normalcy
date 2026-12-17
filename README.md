@@ -25,7 +25,7 @@ short commands for apps, desktops, tabs and windows, without touching the mouse.
 - **Vim-style triggers.** `h` `j` `k` `l` for halves, `hh` `jk` `ll` for thirds,
   `hk` for the top-left quarter, `d 2` for desktop 2. Arrow keys work too.
 - **Everything is yours to rename.** Every trigger, and the direction keys
-  themselves: pick W A S D or I J K L and the thirds and quarters follow.
+  themselves: pick I J K L or your own and the thirds and quarters follow.
 - **See before you commit.** A translucent box shows where the window will go,
   `d` and `mwd` show your desktops as thumbnails, and `t` previews the app's window.
 - **Keep going.** Shift+Return runs a command and keeps the bar open for the next one.
@@ -92,7 +92,7 @@ Open Settings from the ⌘ menu bar icon or with `set`. Changes save immediately
 | --- | --- |
 | **General** | The hotkey. The bar's style: *Command bar* (a text field with the list under it) or *Minimal* (what you type as key caps, at the top, center or bottom of the screen) or *Dynamic Island* (what you type in a black pill that grows from the top of the screen, around the notch) or *Glow* (colored light along the bottom edge of the screen that rises as you type, with what you type as key caps above it, or hidden). Whether to show the command list, and its layout |
 | **Commands** | App, desktop, tab, scroll and pointer commands, and the pointer step |
-| **Windows** | The direction keys (H J K L, W A S D, I J K L or your own), the window commands, and how far `+` `-` and `re` resize |
+| **Windows** | The direction keys (H J K L, I J K L or your own), the window commands, and how far `+` `-` and `re` resize |
 | **App Shortcuts** | Shortcuts you know in an app, each given a trigger. Add an app, then for each shortcut type a trigger (say `cp`), click **Record** and press the keys (say Ctrl+C). The trigger shows in the bar only while that app is in front |
 | **Keys** | The fixed keys in the command bar, for reference. Whether special keys show as symbols (⌘ ⌥ ↩) or text (Command Option Return) |
 
@@ -143,9 +143,9 @@ It isn't notarized either way: see [Install](#install) for opening a downloaded 
 
 ## Limitations
 
-- Window commands and the preview use the screen that shows the command bar, and
-  desktop thumbnails only cover the first display, so multiple monitors aren't
-  handled well yet.
+- Window commands and the preview use the screen the window is on, but the command
+  bar opens on the one with the keyboard focus, and desktop thumbnails only cover
+  the first display, so multiple monitors aren't handled fully yet.
 - Reading desktops uses a private macOS function, since there's no public one. A
   future macOS update could break it.
 - `mwd` works by briefly dragging the window by its title bar while switching

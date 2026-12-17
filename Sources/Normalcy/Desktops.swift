@@ -13,13 +13,28 @@ struct Desktops: Equatable {
     var count: Int { ids.count }
     var current: Int? { currentID.flatMap { ids.firstIndex(of: $0) }.map { $0 + 1 } } // 1-based; nil on a full-screen app
 
-    static func read() -> Desktops {
-        parse(CGSCopyManagedDisplaySpaces(CGSMainConnectionID()) as? [[String: Any]] ?? [])
+    // The desktops of that screen: with "Displays have separate Spaces" on, each has its own.
+    static func read(on screen: NSScreen? = nil) -> Desktops {
+        let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        let uuid = id.flatMap { CGDisplayCreateUUIDFromDisplayID($0)?.takeRetainedValue() }.map { CFUUIDCreateString(nil, $0) as String }
+        return parse(CGSCopyManagedDisplaySpaces(CGSMainConnectionID()) as? [[String: Any]] ?? [], display: uuid)
     }
 
-    // shortcut: first display only; with "Displays have separate Spaces" on, other monitors are ignored.
-    static func parse(_ displays: [[String: Any]]) -> Desktops {
-        guard let d = displays.first, let spaces = d["Spaces"] as? [[String: Any]] else { return Desktops() }
+    // Every display's desktops. With "Displays have separate Spaces" off there's one entry.
+    static func readAll() -> [Desktops] {
+        let displays = CGSCopyManagedDisplaySpaces(CGSMainConnectionID()) as? [[String: Any]] ?? []
+        return displays.map { parse([$0]) }
+    }
+
+    // The spaces a window is on: one, or every desktop for a window on all of them.
+    static func spaces(of id: CGWindowID) -> [Int] {
+        CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [id] as CFArray) as? [Int] ?? []
+    }
+
+    // The first display when there's no such one: they all share its desktops, or none was named.
+    static func parse(_ displays: [[String: Any]], display: String? = nil) -> Desktops {
+        guard let d = displays.first(where: { display != nil && $0["Display Identifier"] as? String == display }) ?? displays.first,
+              let spaces = d["Spaces"] as? [[String: Any]] else { return Desktops() }
         // type 0 = normal desktop; full-screen apps get their own space but no desktop number.
         let ids = spaces.filter { ($0["type"] as? Int) == 0 }.compactMap { $0["ManagedSpaceID"] as? Int }
         return Desktops(ids: ids, currentID: (d["Current Space"] as? [String: Any])?["ManagedSpaceID"] as? Int)
@@ -84,7 +99,11 @@ enum Snapshot {
     static func windowsBySpace(also: Set<CGWindowID> = []) -> [Int: [Window]] {
         let shown = Set(NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && !$0.isHidden }.map(\.processIdentifier))
-        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        // .optionAll lists by window number, not stacking; only the on-screen list is front to back.
+        // Windows on screen go first in that order, the rest (other desktops) after, as listed.
+        let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = frontToBack(all, onScreen: onScreen.compactMap { $0[kCGWindowNumber as String] as? CGWindowID })
         var out: [Int: [Window]] = [:]
         for w in info {
             guard (w[kCGWindowLayer as String] as? Int) == 0,
@@ -93,12 +112,22 @@ enum Snapshot {
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let b = w[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: b), frame.width > 50, frame.height > 50 else { continue }
-            let spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), 7, [id] as CFArray) as? [Int] ?? []
+            let spaces = Desktops.spaces(of: id)
             let onScreen = w[kCGWindowIsOnscreen as String] as? Bool ?? false
             let title = w[kCGWindowName as String] as? String ?? "" // empty without Screen Recording
             for s in spaces { out[s, default: []].append((id, frame, onScreen, pid, title)) }
         }
         return out
+    }
+
+    // The window list reordered: those in `onScreen` first, in its order, then the rest as they were.
+    static func frontToBack(_ info: [[String: Any]], onScreen: [CGWindowID]) -> [[String: Any]] {
+        let rank = Dictionary(onScreen.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        return info.enumerated().sorted { a, b in
+            let ra = (a.element[kCGWindowNumber as String] as? CGWindowID).flatMap { rank[$0] } ?? Int.max
+            let rb = (b.element[kCGWindowNumber as String] as? CGWindowID).flatMap { rank[$0] } ?? Int.max
+            return (ra, a.offset) < (rb, b.offset)
+        }.map(\.element)
     }
 
     // Stand-in thumbnail for a desktop that isn't on screen: the wallpaper with each of its
@@ -140,14 +169,14 @@ enum Snapshot {
     // Pictures of these windows, on any desktop, handed over one by one as they're taken.
     // Needs Screen Recording permission; hands over nothing without it.
     @MainActor
-    static func windows(_ ids: [CGWindowID], each: (CGWindowID, NSImage) -> Void) async {
+    static func windows(_ ids: [CGWindowID], width: Int = 360, each: (CGWindowID, NSImage) -> Void) async {
         guard !ids.isEmpty, CGPreflightScreenCaptureAccess(),
               let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return }
         for id in ids {
             guard let w = content.windows.first(where: { $0.windowID == id }) else { continue }
             let c = SCStreamConfiguration()
-            c.width = 360
-            c.height = max(Int(360 * w.frame.height / max(w.frame.width, 1)), 1)
+            c.width = width
+            c.height = max(Int(CGFloat(width) * w.frame.height / max(w.frame.width, 1)), 1)
             c.showsCursor = false
             if let cg = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: c) {
                 each(id, NSImage(cgImage: cg, size: .zero))

@@ -335,6 +335,32 @@ enum Command: Equatable {
         }
         return []
     }
+
+    // Layouts with a name in the fill picker.
+    static let fillNames: [(rect: CGRect, title: String)] = [
+        (Action.left, "Left Half"), (.right, "Right Half"), (.top, "Top Half"), (.bottom, "Bottom Half"),
+        (.leftThird, "Left Third"), (.centerThird, "Center Third"), (.rightThird, "Right Third"),
+        (.leftTwoThirds, "Left Two Thirds"), (.rightTwoThirds, "Right Two Thirds"),
+        (.topLeft, "Top Left Quarter"), (.topRight, "Top Right Quarter"),
+        (.bottomLeft, "Bottom Left Quarter"), (.bottomRight, "Bottom Right Quarter"),
+    ].map { (layoutRect($0.0)!, $0.1) }
+
+    // What the fill picker is headed: "Fill Right Half"; the odd space "re" leaves has no name.
+    static func fillTitle(_ f: CGRect) -> String {
+        let near = { (a: CGFloat, b: CGFloat) in abs(a - b) < 0.001 }
+        let name = fillNames.first { near($0.rect.minX, f.minX) && near($0.rect.minY, f.minY)
+            && near($0.rect.width, f.width) && near($0.rect.height, f.height) }?.title
+        return "Fill " + (name ?? "Remaining Space")
+    }
+
+    // Puts a window somewhere, which takes a moment; the fill picker, and after Shift+Enter the
+    // bar, wait for it to land.
+    var placesWindow: Bool {
+        switch self {
+        case .layout, .tabToWindow, .resizeEdge, .moveToDesktop: true
+        default: false
+        }
+    }
 }
 
 final class Panel: NSPanel {
@@ -457,6 +483,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     var thumbWindows: [Int: Set<CGWindowID>] = [:] // space ID -> windows its thumbnail shows
+    var axCache: [pid_t: (at: Date, windows: [CGWindowID: AXWindow]?)] = [:] // see axWindows(of:)
     // Windows last seen actually showing. Apps keep closed windows around, and from another desktop
     // they can't be told from open ones, so only windows seen on screen get drawn into thumbnails.
     var seen = Set<CGWindowID>()
@@ -467,8 +494,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let desks = Desktops.read()
         let settings = settingsWindow.isVisible ? [CGWindowID(settingsWindow.windowNumber)] : []
         let all = Snapshot.windowsBySpace(also: Set(settings))
-        for w in desks.currentID.flatMap({ all[$0] }) ?? [] {
-            if w.onScreen { seen.insert(w.id) } else { seen.remove(w.id) }
+        // Each display shows a desktop of its own, so windows on any of them are seen.
+        for id in Desktops.readAll().compactMap(\.currentID) {
+            for w in all[id] ?? [] { if w.onScreen { seen.insert(w.id) } else { seen.remove(w.id) } }
         }
         let windows = all.mapValues { $0.filter { seen.contains($0.id) } }
         Task { @MainActor in
@@ -545,12 +573,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let fromBar = panel.isVisible // not `--run` from a script
             hide()
             guard let cmd else { return NSSound.beep() }
-            let placedAX = focusedWindow()
             let round = fillRound
-            // "mt h": the new window lands later, once the tab has moved out; then the same offer.
-            run(cmd) { placed in if fromBar, case .tabToWindow(let f?) = cmd { self.fillAfter(f, placed: placed, round: round) } }
-            // A half or side third: offer this desktop's other windows for the space left over.
-            if fromBar, case .layout(let f) = cmd { fillAfter(f, placed: placedAX, round: round) }
+            // Once the window has landed: offer this desktop's other windows for the space left over.
+            run(cmd) { placed in if fromBar { self.fillAfter(cmd, placed: placed, round: round) } }
         }
         palette.submitContinuing = { [weak self] text in
             guard let self, let cmd = palette.parse(text) else { return NSSound.beep() }
@@ -563,21 +588,36 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             palette.text = again
             fillRound += 1 // a fill still waiting from the last Shift+Enter is dropped
             let round = fillRound
-            run(cmd) { placed in if case .tabToWindow(let f?) = cmd { self.fillAfter(f, placed: placed, round: round, keepBar: true) } }
-            if case .layout(let f) = cmd { fillAfter(f, placed: focusedWindow(), round: round, keepBar: true) }
+            // A command that places a window: taking focus back mid-way would stop it short, so the
+            // bar waits until it has landed, and then offers the space left or takes focus back.
+            landing = cmd.placesWindow
+            run(cmd) { placed in self.fillAfter(cmd, placed: placed, round: round, keepBar: true) }
+            if cmd.placesWindow { return }
             // shortcut: fixed delays, not completion callbacks; lengthen if focus comes back too early.
             // Desktop switches come back once the switch lands (see the space-change observer);
             // their delay is only the fallback for when no switch happens, like "d l" on the last desktop.
             let wait: Double = switch cmd {
-            case .ctrlKey, .moveToDesktop: 1.5
-            case .tabToWindow, .open: 0.6
+            case .ctrlKey: 1.5
+            case .open: 0.6
             case .switchTab, .history: 0.35
             case .keys, .pressKeys: 0.6 // after pressAndConfirm's keys, up to 4 of them
             default: 0.2
             }
             scheduleRefocus(after: wait)
         }
-        palette.cancel = { [weak self] in self?.hide() }
+        palette.cancel = { [weak self] in
+            guard let self else { return }
+            // Esc in a fill picker started by Shift+Enter: skip the rest, back to the empty bar.
+            if palette.fill != nil, fillKeepsBar {
+                fillRound += 1
+                palette.fill = nil
+                placePanel()
+                snapshotDesktop()
+                refreshWindows()
+                return
+            }
+            hide() // also drops a fill picker still waiting for its window to land
+        }
         palette.live = { [weak self] cmd in
             guard let self else { return }
             // Tab mode: the keys go straight to the app, which stays active behind the bar, so the
@@ -615,7 +655,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             preview.order(hints.isEmpty ? .below : .above, relativeTo: panel.windowNumber)
         }.store(in: &subs)
         palette.loadShots = { [weak self] ids in
-            Task { @MainActor in await Snapshot.windows(ids) { self?.palette.windowShots[$0] = $1 } }
+            guard let self else { return }
+            let new = ids.filter { self.shotsAsked.insert($0).inserted }
+            // Sharper in the fill picker: the highlighted one is also drawn over the space to fill.
+            let round = palette.shotRound, width = palette.fill == nil ? 360 : 960
+            Task { @MainActor in
+                // One taken before the bar last opened may show the window as it was.
+                await Snapshot.windows(new, width: width) { if self.palette.shotRound == round { self.palette.windowShots[$0] = $1 } }
+            }
         }
         palette.pickWindow = { [weak self] w, keepBar in
             guard let self else { return }
@@ -625,21 +672,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 fillRound += 1 // as in submitContinuing
                 return focus(w, keepBar: true)
             }
-            if keepBar { fillKeepsBar = true }
             hide()
-            if let fill, let ax = axWindow(w.pid, id: w.id) { place(fill, window: ax) }
+            guard let fill else { return focus(w) }
+            fillKeepsBar = keepBar // the last pick decides whether the empty bar comes back
+            let round = fillRound
+            // Closed since the list was made: the area is still empty, so offer it again.
+            guard let ax = axWindow(w.pid, id: w.id) else { NSSound.beep(); return offerFill(round) }
+            filled(fill, with: w.id)
             focus(w)
-            // Quarters: on to the next empty one.
-            if fill != nil {
-                fillTaken.insert(w.id)
-                let round = fillRound
-                whenSettled(axWindow(w.pid, id: w.id)) { self.offerFill(round) }
+            // Once it's in front, macOS's own tiling can place it, with its margins and tile memory.
+            poll(10, { self.isFront(ax, pid: w.pid) }) { front in
+                if front { self.target = NSRunningApplication(processIdentifier: w.pid) }
+                // Quarters: on to the next empty one.
+                self.tile(fill, ax, on: self.fillScreen) { _ in self.offerFill(round) }
             }
         }
-        // Esc out of the fill picker keeps the bar up: back to its usual place, with every window again.
-        palette.$fill.sink { [weak self] fill in
-            if fill == nil, let self, panel.isVisible { placePanel(); refreshWindows() }
-        }.store(in: &subs)
         panel.contentView = NSHostingView(rootView: PaletteView(model: palette))
         preview.contentView = NSHostingView(rootView: LayoutPreview(model: palette))
         preview.isOpaque = false
@@ -688,7 +735,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }.store(in: &subs)
     }
 
-    func show() {
+    // fill: open as the fill picker for that area, offering only `here`. It skips what only the
+    // full bar needs (the disk scan for apps, outputs, every desktop's windows), so it opens fast.
+    func show(fill area: CGRect? = nil, offering here: [WindowItem] = []) {
         endContinuing()
         fillRound += 1 // the bar opened since: a fill picker still waiting is dropped
         target = NSWorkspace.shared.frontmostApplication
@@ -699,14 +748,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         captureWindow()
         palette.apps = runningApps()
-        palette.outputs = Self.outputItems()
-        palette.installed = Self.installedApps()
         palette.text = ""
-        palette.desktops = Desktops.read()
+        palette.desktops = Desktops.read(on: targetScreen)
         loadWallpaper()
-        snapshotDesktop()
-        refreshWindows()
+        if let area {
+            palette.windows = here
+            palette.previousWindow = here.first?.id
+            palette.fill = area
+            palette.selected = palette.initialSelection
+        } else {
+            palette.fill = nil
+            palette.outputs = Self.outputItems()
+            palette.installed = Self.installedApps()
+            snapshotDesktop()
+            refreshWindows()
+        }
         palette.windowShots = [:]
+        palette.shotRound += 1
+        shotsAsked = []
         placePanel()
         panel.makeKeyAndOrderFront(nil)
         if Store.shared.style == .glow { glowPanel.order(.below, relativeTo: panel.windowNumber) }
@@ -720,13 +779,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // After snapshotDesktop, which updates `seen`.
     func refreshWindows() {
-        palette.windows = windowItems()
+        palette.windows = windowItems(palette.desktops)
         palette.previousWindow = previousWindow(in: palette.windows)
         if palette.windowMatches != nil { palette.selected = palette.initialSelection } // "t " typed already: the list moved under it
     }
 
     // A screen-tall column; the view places its content inside by style and position.
     func placePanel() {
+        // The fill picker sits in the space to fill, so the windows offered show where they'll go.
+        if let area = palette.fill, let screen = fillScreen ?? NSScreen.main {
+            let v = screen.visibleFrame
+            preview.setFrame(v, display: false)
+            panel.level = .floating
+            panel.setFrame(Self.fillPanel(NSRect(x: v.minX + v.width * area.minX, y: v.maxY - v.height * area.maxY,
+                                                 width: v.width * area.width, height: v.height * area.height), in: v), display: false)
+            glowPanel.setFrame(NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: 220), display: false)
+            return
+        }
         if let screen = NSScreen.main {
             let v = screen.visibleFrame
             // Dynamic Island hangs from the very top, over the menu bar, so the column reaches it.
@@ -735,7 +804,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.level = island || glow ? .statusBar : .floating
             let bottom = glow ? screen.frame.minY : v.minY, top = island ? screen.frame.maxY : v.maxY
             panel.setFrame(NSRect(x: v.midX - 300, y: bottom, width: 600, height: top - bottom), display: false)
-            preview.setFrame(v, display: false) // same area window commands fill
+            preview.setFrame(targetScreen?.visibleFrame ?? v, display: false) // same area window commands fill
             glowPanel.setFrame(NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: 220), display: false)
         }
     }
@@ -751,78 +820,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    // Looks every 0.05 s until it's ready, `tries` times at most, then says whether it was.
+    func poll(_ tries: Int, _ ready: @escaping () -> Bool, then: @escaping (Bool) -> Void) {
+        if ready() { return then(true) }
+        guard tries > 0 else { return then(false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.poll(tries - 1, ready, then: then) }
+    }
+
     var fillRound = 0 // bumped each time the bar opens
-    var fillAreas: [CGRect] = [] // after a half, third or quarter: the areas a picked window can go to
+    var fillAreas: [CGRect] = [] // after a window was placed: the areas a picked window can go to
     var fillTaken = Set<CGWindowID>() // windows already placed in this round, left out of the list
     var fillKeepsBar = false // started by Shift+Enter: once nothing is left to fill, the empty bar comes back
-
-    func fillAfter(_ f: CGRect, placed: AXUIElement?, round: Int, keepBar: Bool = false) {
-        fillKeepsBar = keepBar
-        fillAreas = Command.fillAreas(f)
-        fillTaken = Set([placed.flatMap { w -> CGWindowID? in
-            var id: CGWindowID = 0
-            return _AXUIElementGetWindow(w, &id) == .success ? id : nil
-        }].compactMap { $0 })
-        whenSettled(placed) { self.offerFill(round) }
-    }
-
-    // The bar again, as "b " listing only the other windows on this desktop, for the first area
-    // left with no window in it; picking one puts it there. Nothing to pick, every area already
-    // has a window, or the switch command off: stays closed.
-    func offerFill(_ round: Int) {
-        // The bar was opened since, or something was typed in it after Shift+Enter: too late to offer.
-        guard round == fillRound, !panel.isVisible || palette.text.isEmpty else { return }
-        let current = Desktops.read().currentID
-        let here = windowItems().filter { $0.space == current && !fillTaken.contains($0.id) }
-        let shown = Self.visibleWindows()
-        let s = Self.screenBounds()
-        let rest = s.flatMap { s in fillAreas.first { r in
-            let area = CGRect(x: s.minX + s.width * r.minX, y: s.minY + s.height * r.minY,
-                              width: s.width * r.width, height: s.height * r.height)
-            return !shown.contains { Self.fills($0.frame, area) }
-        } }
-        guard let b = palette.defs().first(where: { $0.enabled && $0.id == Action.focus.rawValue })?.trigger,
-              let rest, !here.isEmpty else {
-            if fillKeepsBar, !panel.isVisible { show() } // after the last pick: on to the next command
-            return
-        }
-        show()
-        palette.windows = here
-        palette.previousWindow = here.first?.id
-        palette.text = b + " "
-        palette.fill = rest // after the text, whose change would clear it
-        // The bar moves into the space to fill, so the windows offered show where they'll go.
-        if let v = NSScreen.main?.visibleFrame {
-            let area = NSRect(x: v.minX + v.width * rest.minX, y: v.maxY - v.height * rest.maxY,
-                              width: v.width * rest.width, height: v.height * rest.height)
-            panel.setFrame(Self.fillPanel(area, in: v), display: true)
-        }
-    }
-
-    // Centered on the area but never narrower than the window grid needs, so over a third of the
-    // screen it reaches past the area's sides, kept on screen.
-    static func fillPanel(_ area: NSRect, in screen: NSRect) -> NSRect {
-        let w = min(600, screen.width)
-        return NSRect(x: min(max(area.midX - w / 2, screen.minX), screen.maxX - w), y: area.minY, width: w, height: area.height)
-    }
-
-    // A window fills that area: it covers most of it and little else, so a big window behind
-    // doesn't count, and one taking only part of it (a third in a half) leaves it to offer.
-    static func fills(_ w: CGRect, _ area: CGRect) -> Bool {
-        let i = w.intersection(area), size = { (r: CGRect) in r.isNull ? 0 : r.width * r.height }
-        return size(i) >= 0.8 * size(area) && size(i) >= 0.8 * size(w)
-    }
+    var fillScreen: NSScreen? // the one the first window was placed on; picked windows join it there
 
     // Closing stays instant: a fading bar would get caught in a desktop switch.
     func hide() {
         endContinuing()
+        fillRound += 1 // a fill picker still waiting from an earlier command is dropped
         panel.orderOut(nil)
         preview.orderOut(nil)
         glowPanel.orderOut(nil)
         // Drop the last command's preview box now, unanimated, so it never shows on the next open.
         var t = Transaction()
         t.disablesAnimations = true
-        withTransaction(t) { palette.text = "" }
+        withTransaction(t) { palette.text = ""; palette.fill = nil }
         palette.visible = false
     }
 
@@ -835,6 +856,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pendingFocus?.cancel()
         pendingFocus = nil
         continuing = false
+        landing = false
         steppedAside = false
     }
 
@@ -906,18 +928,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Every window for "b ", under its desktop in order, then full-screen apps. Front to back
     // within a desktop. Windows on other desktops are listed
     // only once seen on screen, since apps' kept-around closed windows look just like them.
-    func windowItems() -> [WindowItem] {
-        let desks = Desktops.read()
+    func windowItems(_ desks: Desktops) -> [WindowItem] {
         let all = Snapshot.windowsBySpace()
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0 != .current }
         let byPid = Dictionary(apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [WindowItem] = [], taken = Set<CGWindowID>()
-        for space in desks.ids + all.keys.filter({ !desks.ids.contains($0) }).sorted() {
+        // Accessibility sees only the desktop on screen. It tells real windows from popovers and the
+        // like, and knows their titles without Screen Recording.
+        let here = desks.currentID.flatMap { all[$0] } ?? []
+        let known = axWindows(of: Set(here.filter(\.onScreen).map(\.pid)).intersection(byPid.keys))
+        // A window on all desktops lists once, under the current one, so picking it stays here.
+        let hereIDs = Set(here.filter(\.onScreen).map(\.id))
+        // With "Displays have separate Spaces" on, the other displays' desktops are named for their display.
+        let others = Desktops.readAll().filter { $0.ids != desks.ids }
+        let otherName = { (space: Int) -> String? in
+            for (d, other) in others.enumerated() {
+                if let n = other.ids.firstIndex(of: space) { return "Display \(d + 2) · Desktop \(n + 1)" }
+            }
+            return nil
+        }
+        let rest = all.keys.filter { !desks.ids.contains($0) }.sorted { (otherName($0) == nil ? 1 : 0, $0) < (otherName($1) == nil ? 1 : 0, $1) }
+        for space in desks.ids + rest {
             let n = desks.ids.firstIndex(of: space)
-            let group = n.map { "Desktop \($0 + 1)" + (space == desks.currentID ? " · Current" : "") } ?? "Full Screen"
-            for w in all[space, default: []] where space == desks.currentID ? w.onScreen : seen.contains(w.id) {
-                guard let app = byPid[w.pid], taken.insert(w.id).inserted else { continue } // a window on all desktops lists once
-                out.append(WindowItem(id: w.id, pid: w.pid, app: (app.localizedName ?? "").plain, title: w.title, icon: app.icon, space: space, group: group))
+            let group = n.map { "Desktop \($0 + 1)" + (space == desks.currentID ? " · Current" : "") } ?? otherName(space) ?? "Full Screen"
+            for w in all[space, default: []] where space == desks.currentID ? w.onScreen : seen.contains(w.id) && !hereIDs.contains(w.id) {
+                guard let app = byPid[w.pid] else { continue }
+                let ax = space == desks.currentID ? known[w.pid] : nil
+                guard Self.isListed(w.id, w.frame.size, in: ax), taken.insert(w.id).inserted else { continue }
+                out.append(WindowItem(id: w.id, pid: w.pid, app: (app.localizedName ?? "").plain, title: w.title.isEmpty ? ax?[w.id]?.title ?? "" : w.title,
+                                      icon: app.icon, space: space, group: group))
             }
         }
         return out
@@ -927,8 +966,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // else the front window of the app used before (on another desktop, say).
     // shortcut: stacking order stands in for when windows were used; track window focus if it guesses wrong.
     func previousWindow(in list: [WindowItem]) -> CGWindowID? {
-        let current = Desktops.read().currentID
-        let here = list.filter { $0.id != 0 && $0.space == current }
+        let here = list.filter { $0.id != 0 && $0.space == palette.desktops.currentID }
         if here.count > 1 { return here[1].id }
         let pid = recentApps.first { $0 != target?.processIdentifier && $0 != NSRunningApplication.current.processIdentifier }
         return list.first { $0.id != 0 && $0.pid == pid }?.id
@@ -953,7 +991,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // A full-screen app's space slides in first; the space-change observer cuts that wait short.
             if keepBar { self?.scheduleRefocus(after: w.group == "Full Screen" ? 1.5 : 0.3) }
         }
-        let desks = Desktops.read()
+        let desks = Desktops.read(on: targetScreen)
         // Another app's windows are reachable through Accessibility only on the desktop on screen.
         if w.space != desks.currentID, let n = desks.ids.firstIndex(of: w.space), n < Command.digitKeys.count {
             let steps = desktopKeys(Command.digitKeys[n]).count
@@ -969,7 +1007,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func axWindow(_ pid: pid_t, id: CGWindowID) -> AXUIElement? {
         let ax: [AXUIElement] = axAttr(AXUIElementCreateApplication(pid), kAXWindowsAttribute) ?? []
-        return ax.first { var wid: CGWindowID = 0; return _AXUIElementGetWindow($0, &wid) == .success && wid == id }
+        return ax.first { Self.windowID($0) == id }
+    }
+
+    static func windowID(_ w: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(w, &id) == .success ? id : nil
     }
 
     var recentApps: [pid_t] = [] // pids by last activation, newest first, since Normalcy started
@@ -991,17 +1034,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // The target window's frame, so resize commands can preview where it will go.
     func captureWindow() {
         palette.window = focusedWindow().flatMap(axFrame)
-        palette.screen = Self.screenBounds()
+        targetScreen = Self.screen(of: palette.window)
+        palette.screen = Self.bounds(of: targetScreen)
+        if let v = targetScreen?.visibleFrame { preview.setFrame(v, display: false) }
     }
+
+    var targetScreen: NSScreen? // the one that window is on, as of captureWindow
+    var shotsAsked = Set<CGWindowID>() // windows whose picture was asked for since the bar opened
 
     var pendingFocus: DispatchWorkItem? // Shift+Return on a window on another desktop: brings it forward once there
     var dragging = false // moveWindow is holding the mouse down
 
+    var landing = false // Shift+Return on a command that places a window: it hasn't landed yet
+
     var pendingRefocus: DispatchWorkItem?
-    // Not while a window is still on its way: that schedules its own once it's done.
+    // Not while a window is still on its way: that takes focus back itself once it's done.
     func scheduleRefocus(after delay: Double) {
         pendingRefocus?.cancel()
-        guard pendingFocus == nil, !dragging else { return }
+        guard pendingFocus == nil, !dragging, !landing else { return }
         let w = DispatchWorkItem { [weak self] in self?.refocus() }
         pendingRefocus = w
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
@@ -1010,22 +1060,25 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var steppedAside = false // the bar hid for pressAndConfirm's keys and comes back on refocus
 
     func refocus() {
+        pendingRefocus?.cancel()
         continuing = false
+        landing = false
         guard panel.isVisible || steppedAside else { return }
         steppedAside = false
         target = NSWorkspace.shared.frontmostApplication
         captureWindow()
         palette.apps = runningApps()
         palette.outputs = Self.outputItems()
-        palette.desktops = Desktops.read()
+        palette.desktops = Desktops.read(on: targetScreen)
         snapshotDesktop() // the command may have changed this desktop
         refreshWindows()
         panel.makeKeyAndOrderFront(nil)
         palette.focusToken += 1
     }
 
-    // placed: after "mt" with a layout, the window that went there.
-    func run(_ cmd: Command, placed: @escaping (AXUIElement) -> Void = { _ in }) {
+    // landed: called once for each command that places a window, when that window has stopped
+    // moving; nil when there was none to place.
+    func run(_ cmd: Command, landed: @escaping (AXUIElement?) -> Void = { _ in }) {
         switch cmd {
         case .open(let name):
             _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-a", name])
@@ -1041,18 +1094,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.pressCtrl(self.desktopKeys(key))
             }
         case .moveToDesktop(let key):
-            moveWindow(toDesktop: key)
+            moveWindow(toDesktop: key, landed: landed)
         case .layout(let f):
-            let w = focusedWindow()
-            guard macTile(f) else { return place(f) }
-            // macOS's own tiling sometimes leaves the window where it was, e.g. once it was resized
-            // by hand since it last tiled, or stops it mid-way; then put it there directly.
-            whenSettled(w) { [weak self] in
-                guard let self, let w, let b = Self.screenBounds(), let now = axFrame(w) else { return }
-                if !Self.near(now, Self.frame(f, in: b)) { place(f, window: w) }
-            }
-        case .resize, .resizeEdge:
+            guard let w = focusedWindow() else { return landed(nil) }
+            tile(f, w, on: Self.screen(of: axFrame(w)), landed: landed)
+        case .resize:
             resizeFocused(cmd)
+        case .resizeEdge:
+            // Nothing moved (re hl, or a window at its smallest): nothing was placed either.
+            let w = resizeFocused(cmd)
+            whenSettled(w) { landed(w.flatMap(self.axFrame) == nil ? nil : w) }
         case .scroll(let steps):
             scroll(steps)
         case .pointerTo(let p):
@@ -1073,18 +1124,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let origin { AXUIElementPerformAction(origin, kAXRaiseAction as CFString) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 let before = self.windows()
-                guard self.pressMenuItem("Move Tab to New Window") else { return NSSound.beep() }
-                guard let origin else { return }
+                guard self.pressMenuItem("Move Tab to New Window") else { NSSound.beep(); return landed(nil) }
                 self.waitForNewWindow(before: before) { new in
                     // No new window: no tab moved out (e.g. only one tab), so leave things alone.
-                    guard let new else { return }
+                    guard let new else { return landed(nil) }
                     // Safari opens the moved tab as the new window. Apps using standard macOS tabs
                     // keep the moved tab's own window, and the tabs left behind become the new one.
-                    let movedIsNew = self.focusedWindow().map { CFEqual($0, new) } ?? false
-                    if let layout {
-                        let w = movedIsNew ? new : origin
-                        self.place(layout, window: w)
-                        placed(w)
+                    // The moved tab's window is the one in front, once focus has stopped moving:
+                    // twice in a row, as it can pass over the new one, or get there late.
+                    var last = false
+                    self.poll(10) {
+                        let now = self.frontWindow().map { CFEqual($0, new) } ?? false
+                        defer { last = now }
+                        return now && last
+                    } then: { movedIsNew in
+                        let w = movedIsNew ? new : origin ?? new
+                        if let layout { self.place(layout, window: w) }
+                        self.whenSettled(w) { landed(w) }
                     }
                 }
             }
@@ -1231,7 +1287,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // When it's off, step there with Ctrl+Left/Right from the current desktop instead.
     func desktopKeys(_ key: CGKeyCode) -> [CGKeyCode] {
         guard let i = Command.digitKeys.firstIndex(of: key), !Self.shortcutEnabled(118 + i),
-              let cur = Desktops.read().current else { return [key] }
+              let cur = Desktops.read(on: Self.screen(of: focusedWindow().flatMap(axFrame))).current else { return [key] }
         let n = i + 1
         return Array(repeating: n > cur ? 124 : 123, count: abs(n - cur))
     }
@@ -1244,11 +1300,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // No public API moves a window between spaces. Instead: hold the mouse down on the
     // title bar, switch desktop, release — macOS carries a dragged window along.
-    func moveWindow(toDesktop key: CGKeyCode) {
+    func moveWindow(toDesktop key: CGKeyCode, landed: @escaping (AXUIElement?) -> Void = { _ in }) {
         let keys = desktopKeys(key)
         guard !dragging, AXIsProcessTrusted(), !keys.isEmpty, let w = focusedWindow(), let grab = titleBarPoint(w) else {
-            NSSound.beep(); return
+            NSSound.beep(); return landed(nil)
         }
+        let screen = Self.screen(of: axFrame(w)), from = Desktops.read(on: screen).currentID
         dragging = true
         pendingRefocus?.cancel()
         let restore = CGEvent(source: nil)?.location ?? grab
@@ -1262,7 +1319,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 CGWarpMouseCursorPosition(restore)
                 // Runs even if the bar closed meanwhile, so the button never stays down.
                 self.dragging = false
-                if self.continuing { self.scheduleRefocus(after: 0.3) }
+                // Landed once the other desktop is the current one; never when there was none that way.
+                self.poll(20) { Desktops.read(on: screen).currentID != from } then: { moved in
+                    // The drag may not have caught the window: then the desktop changed without it.
+                    guard moved, let id = Self.windowID(w), let now = Desktops.read(on: screen).currentID,
+                          Desktops.spaces(of: id).contains(now) else { return landed(nil) }
+                    self.whenSettled(w) { landed(w) }
+                }
             }
         }
     }
@@ -1298,7 +1361,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // An element is skipped when its middle is scrolled out of view; nothing inside it gets its own label.
     // shortcut: stops after 5000 elements and doesn't check for things covering it; raise if big pages miss labels.
     func clickableFrames() -> [CGRect] {
-        guard let win = focusedWindow(), let wf = axFrame(win) else { return [] }
+        guard let win = frontWindow(), let wf = axFrame(win) else { return [] }
         let attrs = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute] as CFArray
         var out: [CGRect] = [], budget = 5000
         func walk(_ e: AXUIElement, _ clip: CGRect) {
@@ -1340,10 +1403,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // space no-drag won't move. Upgrade: try the next widest stretch if the window didn't follow.
     func titleBarPoint(_ w: AXUIElement) -> CGPoint? {
         guard let wf = axFrame(w) else { return nil }
-        var zoom: CFTypeRef?
         let start: CGPoint
-        if AXUIElementCopyAttributeValue(w, kAXZoomButtonAttribute as CFString, &zoom) == .success,
-           let zoom, let f = axFrame(zoom as! AXUIElement) {
+        if let zoom = axElement(w, kAXZoomButtonAttribute), let f = axFrame(zoom) {
             start = CGPoint(x: f.maxX + 8, y: f.midY)
         } else {
             start = CGPoint(x: wf.minX + 90, y: wf.minY + 12)
@@ -1400,13 +1461,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func axFrame(_ e: AXUIElement) -> CGRect? {
-        var p: CFTypeRef?, s: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(e, kAXPositionAttribute as CFString, &p) == .success,
-              AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &s) == .success,
-              let p, let s else { return nil }
-        var origin = CGPoint.zero, size = CGSize.zero
-        AXValueGetValue(p as! AXValue, .cgPoint, &origin)
-        AXValueGetValue(s as! AXValue, .cgSize, &size)
+        guard let origin = axValue(e, kAXPositionAttribute, .cgPoint, CGPoint.zero),
+              let size = axValue(e, kAXSizeAttribute, .cgSize, CGSize.zero) else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
@@ -1452,7 +1508,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return kids.lazy.compactMap { find($0, depth + 1) }.first
         }
         guard let bar: AXUIElement = axAttr(AXUIElementCreateApplication(pid), kAXMenuBarAttribute),
-              let item = find(bar, 0) else { return false }
+              let item = find(bar, 0), (axAttr(item, kAXEnabledAttribute) as Bool?) == true else { return false }
         return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
     }
 
@@ -1462,42 +1518,96 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // Polls up to 1 s for a window that wasn't there before; how long it takes varies by app.
+    // Not a popover or a status bubble that happens to show up meanwhile.
     func waitForNewWindow(before: [AXUIElement], tries: Int = 20, then: @escaping (AXUIElement?) -> Void) {
-        if let w = windows().first(where: { w in !before.contains { CFEqual($0, w) } }) { return then(w) }
+        if let w = windows().first(where: { w in !before.contains { CFEqual($0, w) } && isStandard(w) }) { return then(w) }
         guard tries > 0 else { return then(nil) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             self.waitForNewWindow(before: before, tries: tries - 1, then: then)
         }
     }
 
+    // A window to place or list, not a dialog, floating panel, popover, sheet or status bubble.
+    // Some apps don't say what their windows are; then those of a usable size count.
+    static func isStandard(role: String?, subrole: String?, size: CGSize) -> Bool {
+        guard role == nil || role == kAXWindowRole, size.width > 50, size.height > 50 else { return false }
+        if let subrole, subrole != kAXUnknownSubrole { return subrole == kAXStandardWindowSubrole }
+        return size.width >= 120 && size.height >= 100
+    }
+
+    func isStandard(_ w: AXUIElement) -> Bool {
+        Self.isStandard(role: axAttr(w, kAXRoleAttribute), subrole: axAttr(w, kAXSubroleAttribute), size: axFrame(w)?.size ?? .zero)
+    }
+
+    typealias AXWindow = (title: String, standard: Bool)
+
+    // Those of several apps, asked side by side: each takes about 20 ms to answer, and the bar
+    // waits for it to open. An app missing from the result didn't answer. Answers are kept for
+    // half a second, so the fill picker, which asks two or three times as it opens, asks once.
+    func axWindows(of pids: Set<pid_t>) -> [pid_t: [CGWindowID: AXWindow]] {
+        let now = Date()
+        axCache = axCache.filter { now.timeIntervalSince($0.value.at) < 0.5 }
+        let ask = Array(pids.filter { axCache[$0] == nil }), lock = NSLock()
+        var found: [pid_t: [CGWindowID: AXWindow]?] = [:]
+        DispatchQueue.concurrentPerform(iterations: ask.count) { i in
+            let windows = self.axWindows(ask[i])
+            lock.withLock { found[ask[i]] = windows }
+        }
+        for (pid, windows) in found { axCache[pid] = (now, windows) }
+        return pids.reduce(into: [:]) { out, pid in if let w = axCache[pid]?.windows { out[pid] = w } }
+    }
+
+    // What Accessibility knows about an app's windows on this desktop, by window ID; nil when
+    // it couldn't ask (no permission) or the app didn't answer in time.
+    func axWindows(_ pid: pid_t) -> [CGWindowID: AXWindow]? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25) // an app that hangs must not hold up the bar
+        guard let windows: [AXUIElement] = axAttr(app, kAXWindowsAttribute) else { return nil }
+        var out: [CGWindowID: AXWindow] = [:]
+        for w in windows {
+            if let id = Self.windowID(w) { out[id] = (axAttr(w, kAXTitleAttribute) ?? "", isStandard(w)) }
+        }
+        return out
+    }
+
+    // Whether a window on screen belongs in the list. Accessibility leaves popovers and the like
+    // out of an app's windows, or calls them something else. An app with nothing but a dialog keeps
+    // it. When Accessibility couldn't say (no permission, the app didn't answer, or another
+    // desktop, which it can't see): nil, and size alone decides. An app it says has no windows
+    // has none: what's left on screen is a closed window's leftover.
+    static func isListed(_ id: CGWindowID, _ size: CGSize, in ax: [CGWindowID: AXWindow]?) -> Bool {
+        let usable = size.width >= 120 && size.height >= 100
+        guard let ax else { return usable }
+        guard let w = ax[id] else { return false }
+        return w.standard || usable && !ax.values.contains { $0.standard }
+    }
+
     // Windows of regular apps showing on this desktop, front to back. Frames are global, top-left origin.
-    static func visibleWindows() -> [(pid: pid_t, frame: CGRect)] {
+    func visibleWindows() -> [(id: CGWindowID, pid: pid_t, frame: CGRect)] {
         let regular = Set(NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0 != NSRunningApplication.current }.map(\.processIdentifier))
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return info.compactMap { w in
+        let shown = info.compactMap { w -> (id: CGWindowID, pid: pid_t, frame: CGRect)? in
             guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let id = w[kCGWindowNumber as String] as? CGWindowID,
                   let pid = w[kCGWindowOwnerPID as String] as? pid_t, regular.contains(pid),
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let b = w[kCGWindowBounds as String] as? NSDictionary,
-                  let f = CGRect(dictionaryRepresentation: b), f.width > 50, f.height > 50 else { return nil }
-            return (pid, f)
+                  let f = CGRect(dictionaryRepresentation: b) else { return nil }
+            return (id, pid, f)
         }
-    }
-
-    // The app's AX window with exactly this frame.
-    func axWindow(_ pid: pid_t, _ frame: CGRect) -> AXUIElement? {
-        let ax: [AXUIElement] = axAttr(AXUIElementCreateApplication(pid), kAXWindowsAttribute) ?? []
-        return ax.first { axFrame($0) == frame }
+        let known = axWindows(of: Set(shown.map(\.pid)))
+        return shown.filter { Self.isListed($0.id, $0.frame.size, in: known[$0.pid]) }
     }
 
     // Switches to the nearest window on this desktop in that direction from the front window.
     func focusWindow(_ dir: Action) {
-        let wins = Self.visibleWindows()
-        // The list is front to back, so the target app's first window is the one in front.
-        guard let cur = wins.firstIndex(where: { $0.pid == target?.processIdentifier }),
+        let wins = visibleWindows(), front = focusedWindow().flatMap(Self.windowID)
+        // The list is front to back, so failing that, the target app's first window is the one in front.
+        guard let cur = wins.firstIndex(where: { $0.id == front }) ?? wins.firstIndex(where: { $0.pid == target?.processIdentifier }),
               let i = Self.neighbor(of: wins[cur].frame, in: wins.map(\.frame), toward: dir, skip: cur),
               let app = NSRunningApplication(processIdentifier: wins[i].pid) else { return NSSound.beep() }
-        if let w = axWindow(wins[i].pid, wins[i].frame) {
+        if let w = axWindow(wins[i].pid, id: wins[i].id) {
             AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(w, kAXRaiseAction as CFString)
         }
@@ -1522,15 +1632,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .min { $0.1 < $1.1 }?.0
     }
 
+    // The window to place, resize or move: the one in front, or when that's a dialog or a floating
+    // panel, the window it belongs to.
     func focusedWindow() -> AXUIElement? {
+        let front = frontWindow()
+        guard let target, target != .current, !(front.map(isStandard) ?? false) else { return front }
+        let main = axElement(AXUIElementCreateApplication(target.processIdentifier), kAXMainWindowAttribute)
+        if let main, isStandard(main) { return main }
+        return windows().first { isStandard($0) && (axAttr($0, kAXMinimizedAttribute) as Bool?) != true } ?? front
+    }
+
+    // The window keys go to, whatever kind it is.
+    func frontWindow() -> AXUIElement? {
         guard let app = target else { return nil }
-        var win: CFTypeRef?
-        let ax = AXUIElementCreateApplication(app.processIdentifier)
         // In front of our own Settings, the bar is the focused window; Settings is the main one.
         let attr = app == .current ? kAXMainWindowAttribute : kAXFocusedWindowAttribute
-        guard AXUIElementCopyAttributeValue(ax, attr as CFString, &win) == .success,
-              let win else { return nil }
-        return (win as! AXUIElement)
+        return axElement(AXUIElementCreateApplication(app.processIdentifier), attr)
     }
 
     // tn / tp / ts in our own Settings: its pages are toolbar tabs, which Cmd+Shift+] doesn't move.
@@ -1540,12 +1657,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tabs.selectedTabViewItemIndex = (tabs.selectedTabViewItemIndex + (next ? 1 : -1) + n) % n
     }
 
-    func place(_ f: CGRect, window: AXUIElement? = nil) {
-        // shortcut: uses the screen with the panel, not the window's own screen; fix for multi-monitor
-        guard let w = window ?? focusedWindow(), let screen = NSScreen.main, let primary = NSScreen.screens.first else { return }
-        let v = screen.visibleFrame
-        // AX uses top-left origin of the primary screen; AppKit uses bottom-left.
-        let bounds = CGRect(x: v.minX, y: primary.frame.maxY - v.maxY, width: v.width, height: v.height)
+    // That window has the keyboard: its app is in front and it's that app's focused window.
+    func isFront(_ w: AXUIElement, pid: pid_t) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let focused: AXUIElement = axElement(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute) else { return false }
+        return CFEqual(focused, w)
+    }
+
+    // On the screen the window is on, unless another is given.
+    func place(_ f: CGRect, window w: AXUIElement, on screen: NSScreen? = nil) {
+        guard let bounds = Self.bounds(of: screen ?? Self.screen(of: axFrame(w))) else { return }
         setFrame(w, Self.frame(f, in: bounds), bounds: bounds)
     }
 
@@ -1554,9 +1675,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         CGRect(x: b.minX + b.width * f.minX, y: b.minY + b.height * f.minY, width: b.width * f.width, height: b.height * f.height)
     }
 
-    // Every edge within 30 points: room for the margins macOS can leave around tiled windows.
-    static func near(_ a: CGRect, _ b: CGRect) -> Bool {
-        [a.minX - b.minX, a.minY - b.minY, a.maxX - b.maxX, a.maxY - b.maxY].allSatisfy { abs($0) <= 30 }
+    // Every edge that close: by default, the margins macOS can leave around tiled windows.
+    static func near(_ a: CGRect, _ b: CGRect, within gap: CGFloat = 16) -> Bool {
+        [a.minX - b.minX, a.minY - b.minY, a.maxX - b.maxX, a.maxY - b.maxY].allSatisfy { abs($0) <= gap }
+    }
+
+    // macOS put the window there. One that can't take just any size (a terminal, in whole lines)
+    // may end a bit further off, but not one that never moved. No further off than `fills`
+    // allows, so a window taken as tiled is also taken as filling its area.
+    static func tiled(_ now: CGRect, from before: CGRect?, to target: CGRect) -> Bool {
+        near(now, target) || now != before && near(now, target, within: edgeGap)
     }
 
     // Scrolls the target window a quarter of its height (or width) per step, aimed at the
@@ -1569,7 +1697,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var scrollTimer: Timer?
 
     func scroll(_ steps: CGSize) {
-        guard let w = focusedWindow(), let f = axFrame(w) else { return }
+        guard let w = frontWindow(), let f = axFrame(w) else { return }
         scrollLeft.width -= steps.width * f.width / 4
         scrollLeft.height -= steps.height * f.height / 4
         scrollAt = CGPoint(x: f.midX, y: f.midY)
@@ -1601,22 +1729,42 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return Int32(part == 0 ? (left > 0 ? 1 : -1) : part)
     }
 
-    // Visible area of the bar's screen, in AX coordinates (top-left origin of the primary screen).
-    static func screenBounds() -> CGRect? {
-        guard let v = NSScreen.main?.visibleFrame, let primary = NSScreen.screens.first else { return nil }
+    // The screen most of a frame (AX coordinates) is on, else the one with the keyboard focus.
+    static func screen(of frame: CGRect?) -> NSScreen? {
+        let all = NSScreen.screens
+        guard let frame, all.count > 1, let top = all.first?.frame.maxY else { return NSScreen.main }
+        let frames = all.map { CGRect(x: $0.frame.minX, y: top - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height) }
+        return mostOn(frame, frames).map { all[$0] } ?? NSScreen.main
+    }
+
+    static func mostOn(_ f: CGRect, _ screens: [CGRect]) -> Int? {
+        let parts = screens.map { s in let i = s.intersection(f); return i.isNull ? 0 : i.width * i.height }
+        return parts.indices.max { parts[$0] < parts[$1] }.flatMap { parts[$0] > 0 ? $0 : nil }
+    }
+
+    // A screen's visible area, in AX coordinates (top-left origin of the primary screen).
+    static func bounds(of screen: NSScreen?) -> CGRect? {
+        guard let v = screen?.visibleFrame, let primary = NSScreen.screens.first else { return nil }
         return CGRect(x: v.minX, y: primary.frame.maxY - v.maxY, width: v.width, height: v.height)
     }
 
-    func resizeFocused(_ cmd: Command) {
-        guard let w = focusedWindow(), let frame = axFrame(w), let bounds = Self.screenBounds(),
-              let target = Self.resized(frame, cmd, bounds: bounds, steps: Store.shared.resizeSteps) else { return }
+    // Returns the window it resized, if any; nil when it didn't move or change size.
+    @discardableResult
+    func resizeFocused(_ cmd: Command) -> AXUIElement? {
+        guard let w = focusedWindow(), let frame = axFrame(w), let bounds = Self.bounds(of: Self.screen(of: frame)),
+              let target = Self.resized(frame, cmd, bounds: bounds, steps: Store.shared.resizeSteps) else { return nil }
         // Read the neighbors before the window moves, while their frames still line up.
-        let others = Store.shared.resizeNeighbors ? Self.visibleWindows().filter { $0.frame != frame } : []
+        let id = Self.windowID(w)
+        // Only on this screen: one on the next monitor, touching at the seam, isn't beside it.
+        let screen = Self.screen(of: frame)
+        let others = Store.shared.resizeNeighbors ? visibleWindows().filter { $0.id != id && Self.screen(of: $0.frame) == screen } : []
         setFrame(w, target, bounds: bounds)
-        guard let now = axFrame(w) else { return }
+        guard let now = axFrame(w) else { return nil }
+        if Self.near(now, frame, within: 1) { return nil }
         for (i, f) in Self.neighborsResized(old: frame, new: now, others: others.map(\.frame)) {
-            if let n = axWindow(others[i].pid, others[i].frame) { setFrame(n, f, bounds: bounds) }
+            if let n = axWindow(others[i].pid, id: others[i].id) { setFrame(n, f, bounds: bounds) }
         }
+        return w
     }
 
     // Windows beside an edge that moved follow it, keeping their gap: growing the left window
@@ -1678,15 +1826,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Target rect in AX coordinates (top-left origin of the primary screen).
     func setFrame(_ w: AXUIElement, _ target: CGRect, bounds: CGRect) {
         var origin = target.origin, size = target.size
+        let before = axFrame(w)?.size
         // Size on both sides of the move: too big for the new place, the move would stop short;
         // too big for the old one, the first resize would.
         AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
         AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
         AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
-        // Fixed-size windows (like many settings windows) ignore the size: center what they kept.
-        guard let actual = axFrame(w)?.size, !Self.sameSize(actual, target.size) else { return }
-        var centered = Self.center(actual, in: target, bounds: bounds)
-        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &centered)!)
+        guard let actual = axFrame(w), !Self.sameSize(actual.size, target.size) else { return }
+        var resizable: DarwinBoolean = true
+        AXUIElementIsAttributeSettable(w, kAXSizeAttribute as CFString, &resizable)
+        var settled = Self.settled(target, before: before ?? actual.size, actual: actual.size, resizable: resizable.boolValue, bounds: bounds)
+        guard settled != actual.origin else { return }
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &settled)!)
+    }
+
+    // Where a window goes that didn't take the size asked for. Ones that stay well short of the
+    // target are centered in it: they can't be resized, say they can and ignore being made
+    // bigger, or stop at their largest. Whatever size they had before, so a second move puts
+    // them where the first did. The rest only rounded it, or stopped at their smallest: they keep
+    // to the target's edges, moved back only as far as it takes to stay on screen.
+    static func settled(_ target: CGRect, before: CGSize, actual: CGSize, resizable: Bool, bounds: CGRect) -> CGPoint {
+        let ignored = target.width > actual.width + 40 || target.height > actual.height + 40
+        if !resizable || ignored { return center(actual, in: target, bounds: bounds) }
+        return CGPoint(x: max(bounds.minX, min(target.minX, bounds.maxX - actual.width)),
+                       y: max(bounds.minY, min(target.minY, bounds.maxY - actual.height)))
     }
 
     // Within a point: windows round fractional sizes, like a third of the screen.
@@ -1708,6 +1871,22 @@ func axAttr<T>(_ e: AXUIElement, _ name: String) -> T? {
     return v as? T
 }
 
+// An attribute that should be an element. `as?` can't check CF types, so its type ID is checked.
+func axElement(_ e: AXUIElement, _ name: String) -> AXUIElement? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success, let v,
+          CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+    return (v as! AXUIElement)
+}
+
+// An attribute holding a point or size, nil when it's something else.
+func axValue<T>(_ e: AXUIElement, _ name: String, _ type: AXValueType, _ empty: T) -> T? {
+    var v: CFTypeRef?, out = empty
+    guard AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success, let v,
+          CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetValue(v as! AXValue, type, &out) else { return nil }
+    return out
+}
+
 @main
 enum Main {
     static let app = App()
@@ -1723,822 +1902,4 @@ enum Main {
         NSApplication.shared.setActivationPolicy(.accessory)
         NSApplication.shared.delegate = app
         NSApplication.shared.run()
-    }
-
-    static func selfTest() {
-        let d = CommandDef.defaults
-        precondition(Command.parse("o Safari", d) == .open("Safari"))
-        precondition(Command.parse("o Visual Studio Code", d) == .open("Visual Studio Code"))
-        precondition(Command.parse("t saf", d) == .focus("saf"))
-        precondition(Command.parse("t h", d) == .focusWindow(.left))
-        precondition(Command.parse("t ho", d) == .focus("ho"))
-        precondition(Command.parse("vol set 50", d) == .volume(app: nil, .set(50)))
-        precondition(Command.parse("vol set 101", d) == nil)
-        precondition(Command.parse("vol kk", d) == .volume(app: nil, .step(2)))
-        precondition(Command.parse("vol j", d) == .volume(app: nil, .step(-1)))
-        precondition(Command.parse("vol m", d) == .volume(app: nil, .mute))
-        precondition(Command.parse("vol out", d) == nil)
-        precondition(Command.parse("vol out MacBook Pro Speakers", d) == .volume(app: nil, .output("MacBook Pro Speakers")))
-        precondition(Command.parse("vol google chrome set 30", d) == .volume(app: "google chrome", .set(30)))
-        precondition(Command.parse("vol safari k", d) == .volume(app: "safari", .step(1)))
-        precondition(Command.parse("vol h", d) == nil) // left and right don't change it; "h" is an app name
-        precondition(Command.parse("vol safari out air", d) == .volume(app: "safari", .output("air")))
-        precondition(Command.parse("vol safari", d) == nil)
-        precondition(App.widestRunMiddle([0, 8, 16, 24, 32, 40], [true, false, true, true, true, false]) == 24)
-        precondition(App.widestRunMiddle([0, 8], [false, false]) == nil && App.widestRunMiddle([0, 8], [true, true]) == 4)
-        var broken = d
-        broken[broken.firstIndex { $0.id == "left" }!].trigger = " "
-        broken[broken.firstIndex { $0.id == "leftThird" }!].trigger = "  "
-        broken[broken.firstIndex { $0.id == "top" }!].enabled = false
-        let fixed = Store.repairDirections(broken)
-        precondition(fixed.first { $0.id == "left" }?.trigger == "h" && fixed.first { $0.id == "leftThird" }?.trigger == "hh")
-        precondition(fixed.first { $0.id == "top" }?.enabled == false && Store.repairDirections(d) == d)
-        precondition(Command.parse("pp", d) == .media(.playPause) && Command.parse("nx", d) == .media(.next))
-        precondition(Command.parse("ff", d) == .media(.skip(10)) && Command.parse("rw", d) == .media(.skip(-10)))
-        precondition(Command.parse("ff 3", d) == nil)
-        // Every tap output channel gets the tap's left, right, left, … at the gain.
-        var src: [Float32] = [1, 2, 3, 4], dst = [Float32](repeating: 9, count: 6)
-        src.withUnsafeMutableBytes { sb in dst.withUnsafeMutableBytes { db in
-            var inList = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: sb.baseAddress))
-            var outList = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 24, mData: db.baseAddress))
-            if #available(macOS 14.2, *) { AppRoute.copy(&inList, &outList, gain: 0.5) }
-        } }
-        precondition(dst == [0.5, 1, 1.5, 2, 0, 0]) // frames past the tap's are silent
-        let tiles = [CGRect(x: 0, y: 0, width: 100, height: 100), CGRect(x: 200, y: 0, width: 100, height: 100),
-                     CGRect(x: 200, y: 200, width: 100, height: 100), CGRect(x: 400, y: 150, width: 100, height: 100)]
-        precondition(App.neighbor(of: tiles[0], in: tiles, toward: .right, skip: 0) == 1)
-        precondition(App.neighbor(of: tiles[1], in: tiles, toward: .bottom, skip: 1) == 2)
-        precondition(App.neighbor(of: tiles[1], in: tiles, toward: .left, skip: 1) == 0)
-        precondition(App.neighbor(of: tiles[0], in: tiles, toward: .top, skip: 0) == nil)
-        let leftHalf = CGRect(x: 0, y: 0, width: 500, height: 800), rightHalf = CGRect(x: 510, y: 0, width: 490, height: 800)
-        precondition(App.neighborsResized(old: leftHalf, new: CGRect(x: 0, y: 0, width: 600, height: 800), others: [rightHalf, tiles[0]])
-                     == [0: CGRect(x: 610, y: 0, width: 390, height: 800)])
-        precondition(Command.fillAreas(Command.layoutRect(.left)!) == [Command.layoutRect(.right)!])
-        precondition(Command.fillAreas(Command.layoutRect(.bottom)!) == [Command.layoutRect(.top)!])
-        precondition(Command.fillAreas(Command.layoutRect(.rightThird)!) == [.leftThird, .centerThird].map { Command.layoutRect($0)! })
-        precondition(Command.fillAreas(Command.layoutRect(.leftThird)!) == [.rightThird, .centerThird].map { Command.layoutRect($0)! })
-        precondition(Command.fillAreas(Command.layoutRect(.centerThird)!).count == 2)
-        precondition(Command.fillAreas(Command.layoutRect(.leftTwoThirds)!).map { [$0.minX, $0.width].map { ($0 * 3).rounded() } } == [[2, 1]])
-        precondition(Command.fillAreas(Command.layoutRect(.rightTwoThirds)!) == [Command.layoutRect(.leftThird)!])
-        var aka = d
-        aka[aka.firstIndex { $0.id == "full" }!].aliases = "full max"
-        precondition(Command.parse("full", aka) == .layout(Command.layoutRect(.full)!) && Command.parse("max", aka) == Command.parse("f", aka))
-        precondition(Command.parse("full", d) == nil)
-        precondition(Command.parse("hl", d) == .layout(Command.layoutRect(.leftTwoThirds)!))
-        precondition(Command.parse("←→", d) == .layout(Command.layoutRect(.leftTwoThirds)!))
-        precondition(Command.fillAreas(Command.layoutRect(.topLeft)!) == [.topRight, .bottomLeft, .bottomRight].map { Command.layoutRect($0)! })
-        precondition(Command.fillAreas(Command.layoutRect(.bottomRight)!) == [.bottomLeft, .topRight, .topLeft].map { Command.layoutRect($0)! })
-        precondition([.full, .center].allSatisfy { Command.fillAreas(Command.layoutRect($0)!).isEmpty })
-        let rightArea = CGRect(x: 500, y: 0, width: 500, height: 800)
-        precondition(App.fills(CGRect(x: 505, y: 0, width: 495, height: 800), rightArea))
-        precondition(!App.fills(CGRect(x: 0, y: 0, width: 1000, height: 800), rightArea)) // full-screen window behind
-        precondition(!App.fills(CGRect(x: 0, y: 0, width: 500, height: 800), rightArea)) // the placed half
-        precondition(!App.fills(CGRect(x: 667, y: 0, width: 333, height: 800), rightArea)) // a third in the half
-        precondition(App.frame(Command.layoutRect(.right)!, in: CGRect(x: 0, y: 25, width: 1000, height: 800))
-                     == CGRect(x: 500, y: 25, width: 500, height: 800))
-        precondition(App.near(CGRect(x: 508, y: 33, width: 484, height: 784), CGRect(x: 500, y: 25, width: 500, height: 800)))
-        precondition(!App.near(CGRect(x: 600, y: 25, width: 400, height: 800), CGRect(x: 500, y: 25, width: 500, height: 800)))
-        precondition(!App.fills(CGRect(x: 600, y: 300, width: 100, height: 100), rightArea)) // a small one
-        precondition(Command.parse("d 2", d) == .ctrlKey(19))
-        precondition(Command.parse("d l", d) == .ctrlKey(124))
-        precondition(Command.parse("d 0", d) == nil)
-        precondition(Command.parse("mwd 3", d) == .moveToDesktop(20))
-        precondition(Command.parse("mwd h", d) == .moveToDesktop(123))
-        precondition(Command.parse("mwd", d) == nil)
-        precondition(Command.parse("h", d) == .layout(CGRect(x: 0, y: 0, width: 0.5, height: 1)))
-        precondition(Command.parse("set", d) == .settings)
-        precondition(Command.parse("mt", d) == .tabToWindow(nil))
-        precondition(Command.parse("mt h", d) == .tabToWindow(CGRect(x: 0, y: 0, width: 0.5, height: 1)))
-        precondition(Command.parse("mt f", d) == .tabToWindow(CGRect(x: 0, y: 0, width: 1, height: 1)))
-        precondition(Command.parse("mt x", d) == nil)
-        precondition(Command.parse("nt", d) == .keys(HotKey(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(cmdKey), label: "⌘T")))
-        precondition(Command.parse("ct", d) == .keys(HotKey(keyCode: UInt32(kVK_ANSI_W), modifiers: UInt32(cmdKey), label: "⌘W")))
-        precondition(Command.parse("tn", d) == .switchTab(next: true))
-        precondition(Command.parse("tp", d) == .switchTab(next: false))
-        precondition(Command.parse("fw", d) == .history(forward: true))
-        precondition(Command.parse("bk", d) == .history(forward: false))
-        precondition(Command.parse("mt o", d) == nil) // only layout triggers allowed
-        precondition(Command.parse("o", d) == nil)
-        precondition(Command.parse("", d) == nil)
-        // Renamed trigger works, old one doesn't; hidden command doesn't run.
-        var custom = d
-        custom[custom.firstIndex { $0.id == "open" }!].trigger = "open"
-        custom[custom.firstIndex { $0.id == "left" }!].enabled = false
-        precondition(Command.parse("open Safari", custom) == .open("Safari"))
-        precondition(Command.parse("o Safari", custom) == nil)
-        precondition(Command.parse("h", custom) == nil)
-
-        // Palette: filtering and Enter on the selected row.
-        let p = Palette()
-        p.defs = { d }
-        var submitted: String?
-        p.submit = { submitted = $0 }
-        precondition(p.matches.count == d.count)
-        p.text = "c"
-        precondition(p.matches.first?.id == "center") // exact trigger first
-        p.text = "half"
-        precondition(Set(p.matches.map(\.id)) == ["left", "right", "top", "bottom"])
-        p.text = "o Saf"
-        precondition(p.matches.map(\.id) == ["open"])
-        p.text = "o"
-        p.enter()
-        precondition(p.text == "o " && submitted == nil) // needs an app name, so fill trigger
-        p.text = "f"
-        p.enter()
-        precondition(submitted == "f")
-        p.text = "o Safari"
-        p.enter()
-        precondition(submitted == "o Safari")
-        var continued: String?
-        p.submitContinuing = { continued = $0 }
-        p.text = "h"
-        p.enter(continuing: true)
-        precondition(continued == "h")
-
-        // Desktops: full-screen spaces (type 4) aren't numbered.
-        let fake: [[String: Any]] = [[
-            "Current Space": ["ManagedSpaceID": 7],
-            "Spaces": [["ManagedSpaceID": 3, "type": 0], ["ManagedSpaceID": 9, "type": 4], ["ManagedSpaceID": 7, "type": 0]],
-        ]]
-        precondition(Desktops.parse(fake) == Desktops(ids: [3, 7], currentID: 7) && Desktops.parse(fake).current == 2)
-        precondition(Desktops.parse([]) == Desktops())
-        p.desktops = Desktops(ids: [10, 20, 30, 40], currentID: 20)
-        p.text = "d"
-        precondition(p.desktopCommand?.id == "desktop" && p.desktopTarget == nil)
-        p.text = "mwd h"
-        precondition(p.desktopCommand?.id == "move" && p.desktopTarget == 1)
-        p.text = "d 4"
-        precondition(p.desktopTarget == 4)
-        p.text = "f"
-        precondition(p.desktopCommand == nil)
-        // Minimal style key-cap blocks.
-        precondition(Palette.keyBlocks("", showSpaces: false) == [""]) // empty block on open
-        precondition(Palette.keyBlocks("o Safari", showSpaces: false) == ["o", "Safari"])
-        precondition(Palette.keyBlocks("o Safari", showSpaces: true) == ["o", "␣", "Safari"])
-        precondition(Palette.keyBlocks("o ", showSpaces: false) == ["o", ""]) // space pops a new block
-        precondition(Palette.keyBlocks("   ", showSpaces: false) == [""])
-        precondition(Palette.keyBlocks("d ", showSpaces: true) == ["d", "␣", ""])
-        precondition(Palette.keyBlocks("←↓", showSpaces: false) == ["←↓"])
-        precondition(Palette.spacedArrows("←↓") == "←\u{2009}↓")
-        precondition(Palette.spacedArrows("set") == "set")
-        precondition(Palette.spacedArrows("kkkkkkk") == "k×7" && Palette.spacedArrows("llj") == "llj")
-        precondition(Palette.spacedArrows("lllhhh") == "l×3h×3")
-        // Arrow keys type h j k l, adding the space after a command that takes a direction.
-        let r = Palette()
-        r.defs = { d }
-        r.typeArrow("←")
-        precondition(r.text == "←" && r.matches.first?.id == "left")
-        precondition(Command.parse("←", d) == .layout(CGRect(x: 0, y: 0, width: 0.5, height: 1)))
-        precondition(Command.parse("↓", d) == .layout(CGRect(x: 0, y: 0.5, width: 1, height: 0.5)))
-        r.text = "mt"
-        r.typeArrow("←")
-        precondition(r.text == "mt ←")
-        precondition(Command.parse("mt ←", d) == .tabToWindow(CGRect(x: 0, y: 0, width: 0.5, height: 1)))
-        r.text = "mwd "
-        r.typeArrow("→")
-        precondition(r.text == "mwd →" && Command.parse("d →", d) == .ctrlKey(124)) // d's arrows go at once; see below
-        // h j k l add the space too, unless they start another trigger.
-        r.text = "mwd"
-        precondition(r.typeDirection("h") && r.text == "mwd h")
-        r.text = "mt"
-        precondition(r.typeDirection("h") && r.text == "mt h" && !r.typeDirection("x"))
-        r.text = "h"
-        precondition(!r.typeDirection("k")) // "hk" is the top-left corner, typed as usual
-        r.text = ""
-        precondition(!r.typeDirection("h"))
-        var dh = d
-        dh[dh.firstIndex { $0.id == "settings" }!].trigger = "dh"
-        r.defs = { dh }
-        r.text = "d"
-        precondition(!r.typeDirection("h")) // "dh" is a trigger now
-        r.defs = { d }
-        precondition(Command.parse("d ↑", d) == nil) // desktops only go left/right
-        var renamed = d
-        renamed[renamed.firstIndex { $0.id == "left" }!].trigger = "a"
-        precondition(Command.parse("←", renamed) == .layout(CGRect(x: 0, y: 0, width: 0.5, height: 1)))
-
-        // Layout preview follows the typed or highlighted window command.
-        let q = Palette()
-        q.defs = { d }
-        q.text = "h"
-        precondition(q.layoutPreview == CGRect(x: 0, y: 0, width: 0.5, height: 1))
-        q.text = "mt l"
-        precondition(q.layoutPreview == CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
-        q.text = "o Safari"
-        precondition(q.layoutPreview == nil)
-        q.text = "ha" // no exact match; selected row "Left Half" (title match) still previews
-        precondition(q.layoutPreview == CGRect(x: 0, y: 0, width: 0.5, height: 1))
-        // Thirds and quarters, by trigger, by arrows, and after t.
-        // Checked against plain numbers: CGRect also takes Ints, where 1 / 3 is 0.
-        precondition(Command.layoutRect(.leftThird)!.width > 0.33 && Command.layoutRect(.leftThird)!.width < 0.34)
-        precondition(Command.layoutRect(.rightThird)!.minX > 0.66)
-        precondition(Command.parse("hh", d) == .layout(CGRect(x: 0, y: 0, width: 1.0 / 3, height: 1)))
-        precondition(Command.parse("ll", d) == .layout(CGRect(x: 2.0 / 3, y: 0, width: 1.0 / 3, height: 1)))
-        precondition(Command.parse("hk", d) == .layout(CGRect(x: 0, y: 0, width: 0.5, height: 0.5)))
-        precondition(Command.parse("lj", d) == .layout(CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5)))
-        precondition(Command.parse("←↑", d) == Command.parse("hk", d))
-        precondition(Command.parse("↑←", d) == Command.parse("hk", d))
-        precondition(Command.parse("→↓", d) == Command.parse("lj", d))
-        precondition(Command.parse("↓↓", d) == nil)
-        precondition(Command.parse("kh", d) == Command.parse("hk", d))
-        precondition(Command.parse("jl", d) == Command.parse("lj", d))
-        precondition(Command.parse("h↑", d) == Command.parse("hk", d))
-        precondition(Command.parse("kj", d) == nil) // up + down is no corner
-        precondition(Command.parse("←←", d) == Command.parse("hh", d))
-        precondition(Command.parse("→→", d) == Command.parse("ll", d))
-        precondition(Command.parse("mt ←←", d) == .tabToWindow(Command.layoutRect(.leftThird)))
-        precondition(Command.parse("mt kh", d) == .tabToWindow(CGRect(x: 0, y: 0, width: 0.5, height: 0.5)))
-        precondition(Command.parse("mt jk", d) == .tabToWindow(CGRect(x: 1.0 / 3, y: 0, width: 1.0 / 3, height: 1)))
-        let t = Palette()
-        t.defs = { d }
-        t.text = "h"
-        precondition(t.matches.first?.id == "left") // "h" alone still means left half
-        t.typeArrow("←")
-        t.text = "←"
-        t.typeArrow("↑")
-        precondition(t.text == "←↑" && t.layoutPreview == CGRect(x: 0, y: 0, width: 0.5, height: 0.5))
-        t.text = "kh"
-        precondition(t.matches.first?.id == "topLeft")
-        // Direction keys: changing them renames every trigger built from them, all at once.
-        let ijkl = CommandDef.setDirections(Array("jkil").map(String.init), in: d)
-        func trig(_ a: Action, _ defs: [CommandDef]) -> String { defs.first { $0.id == a.rawValue }!.trigger }
-        precondition(trig(.left, ijkl) == "j" && trig(.bottom, ijkl) == "k" && trig(.top, ijkl) == "i")
-        precondition(trig(.leftThird, ijkl) == "jj" && trig(.bottomLeft, ijkl) == "jk" && trig(.topRight, ijkl) == "li")
-        precondition(trig(.centerThird, ijkl) == "ki")
-        precondition(Command.parse("d j", ijkl) == .ctrlKey(123) && Command.parse("d h", ijkl) == nil)
-        precondition(Command.parse("ij", ijkl) == Command.parse("hk", d))
-        precondition(Command.spell("<left> <right>", ijkl) == "j l")
-        var off = d
-        off[off.firstIndex { $0.id == "left" }!].enabled = false
-        precondition(Command.parse("d h", off) == .ctrlKey(123)) // direction key works with Left Half off
-        // The empty key cap names the argument once a command and a space are typed.
-        let h = Palette()
-        h.defs = { d }
-        h.text = "o "
-        precondition(h.argPlaceholder == "app  that app\nfi name  a file\nfo name  a folder")
-        h.text = "d"
-        precondition(h.argPlaceholder == nil)
-        h.text = "mt  "
-        precondition(h.argPlaceholder == "nothing  new window\nh l k j f c  placed there") // one option per line, keys spelled
-        h.text = "d 2"
-        precondition(h.argPlaceholder == nil)
-        h.text = "h "
-        precondition(h.argPlaceholder == nil)
-        // Recorded shortcuts need Control, Option or Command, and read like the menu bar.
-        func keyEvent(_ f: NSEvent.ModifierFlags, _ chars: String, _ code: Int) -> NSEvent {
-            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: f, timestamp: 0, windowNumber: 0,
-                             context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false,
-                             keyCode: UInt16(code))!
-        }
-        precondition(HotKey(event: keyEvent([.option], " ", kVK_Space)) == .standard)
-        precondition(HotKey(event: keyEvent([.command, .shift], "k", kVK_ANSI_K))?.label == "⇧⌘ K")
-        precondition(HotKey.display("⇧⌘ K", symbols: false) == "Shift Command K")
-        precondition(HotKey.display("⌥ Space", symbols: false) == "Option Space")
-        precondition(HotKey.display("⌃ Return", symbols: true) == "⌃ ↩" && HotKey.display("Esc", symbols: true) == "⎋")
-        precondition(HotKey.display("⇧⌘ K", symbols: true) == "⇧⌘ K" && HotKey.display("↩", symbols: false) == "Return")
-        precondition(HotKey(event: keyEvent([.shift], "k", kVK_ANSI_K)) == nil)
-        precondition(Command.parse("+", d) == .resize(1) && Command.parse("-", d) == .resize(-1))
-        precondition(Command.parse("re l", d) == .resizeEdge(CGSize(width: 1, height: 0)))
-        precondition(Command.parse("re hh", d) == .resizeEdge(CGSize(width: -2, height: 0)))
-        precondition(Command.parse("re →↓", d) == .resizeEdge(CGSize(width: 1, height: 1)))
-        // Grow then shrink by the same step lands back on the original size.
-        let unit = CGRect(x: 0, y: 0, width: 1000, height: 1000), steps = ResizeSteps(scale: 0.2, edge: 0.1)
-        let grown = App.resized(CGRect(x: 100, y: 100, width: 400, height: 400), .resize(1), bounds: unit, steps: steps)!
-        precondition(abs(grown.width - 480) < 0.001)
-        precondition(abs(App.resized(grown, .resize(-1), bounds: unit, steps: steps)!.width - 400) < 0.001)
-        precondition(App.resized(CGRect(x: 0, y: 0, width: 400, height: 400), .resizeEdge(CGSize(width: 2, height: 0)),
-                                 bounds: unit, steps: steps)!.width == 600)
-        // A window against the right side moves its left edge: h grows it, l shrinks it.
-        let right = CGRect(x: 600, y: 0, width: 400, height: 1000)
-        precondition(App.resized(right, .resizeEdge(CGSize(width: -1, height: 0)), bounds: unit, steps: steps)
-                     == CGRect(x: 500, y: 0, width: 500, height: 1000))
-        precondition(App.resized(right, .resizeEdge(CGSize(width: 2, height: 0)), bounds: unit, steps: steps)
-                     == CGRect(x: 800, y: 0, width: 200, height: 1000))
-        precondition(App.resized(right, .resizeEdge(CGSize(width: 9, height: 0)), bounds: unit, steps: steps)!.width == 100)
-        precondition(App.resized(right, .resizeEdge(CGSize(width: -9, height: 0)), bounds: unit, steps: steps) == unit)
-        // Full screen: l frees the left edge, h the right one; j frees the top.
-        precondition(App.resized(unit, .resizeEdge(CGSize(width: 2, height: 0)), bounds: unit, steps: steps)
-                     == CGRect(x: 200, y: 0, width: 800, height: 1000))
-        precondition(App.resized(unit, .resizeEdge(CGSize(width: -1, height: 1)), bounds: unit, steps: steps)
-                     == CGRect(x: 0, y: 100, width: 900, height: 900))
-        // Against the bottom: k grows it up.
-        precondition(App.resized(CGRect(x: 0, y: 500, width: 400, height: 500), .resizeEdge(CGSize(width: 0, height: -1)),
-                                 bounds: unit, steps: steps) == CGRect(x: 0, y: 400, width: 400, height: 600))
-        precondition(Command.parse("re x", d) == nil && Command.parse("re", d) == nil)
-        precondition(Command.parse("mt +", d) == nil)
-        precondition(Command.parse("s j", d) == .scroll(CGSize(width: 0, height: 1)))
-        precondition(Command.parse("s kk", d) == .scroll(CGSize(width: 0, height: -2)))
-        precondition(Command.parse("s ↓", d) == .scroll(CGSize(width: 0, height: 1)) && Command.parse("s", d) == nil)
-        // Scrolling runs as each key is typed, without Enter, and leaves "s " ready.
-        let sp = Palette()
-        sp.defs = { d }
-        var scrolled: [Command] = []
-        sp.live = { scrolled.append($0) }
-        sp.text = "s "
-        precondition(sp.scrollKey("j") && scrolled == [.scroll(CGSize(width: 0, height: 1))])
-        precondition(sp.scrollKey("k") && scrolled.last == .scroll(CGSize(width: 0, height: -1)))
-        sp.typeArrow("↑")
-        precondition(scrolled.last == .scroll(CGSize(width: 0, height: -1)) && scrolled.count == 3 && sp.text == "s ")
-        precondition(!sp.scrollKey("x")) // other keys type as usual
-        // "d" + left / right goes to that desktop at once, the key never typed; numbers still are.
-        let dm = Palette()
-        dm.defs = { d }
-        var switched: [Command] = []
-        dm.live = { switched.append($0) }
-        dm.desktopInstant = { true } // not whatever Settings holds
-        dm.text = "d"
-        precondition(dm.typeDirection("l") && dm.text == "d " && switched == [.ctrlKey(124)])
-        dm.typeArrow("←")
-        precondition(switched.last == .ctrlKey(123) && dm.text == "d ")
-        precondition(!dm.desktopKey("2") && !dm.desktopKey("j"))
-        // Set to pick first: left / right move the highlight in the strip, Return goes there.
-        dm.desktopInstant = { false }
-        dm.desktops = Desktops(ids: [10, 20, 30], currentID: 20)
-        var went: String?
-        dm.submit = { went = $0 }
-        dm.text = "d"
-        precondition(dm.typeDirection("l") && dm.desktopTarget == 3 && switched.count == 2)
-        precondition(dm.typeDirection("l") && dm.desktopTarget == 3) // stops at the last
-        dm.typeArrow("←")
-        dm.typeArrow("←")
-        precondition(dm.desktopTarget == 1 && dm.text == "d ")
-        dm.enter()
-        precondition(went == "d 1")
-        sp.text = "s"
-        precondition(sp.typeDirection("j") && sp.text == "s " && scrolled.count == 4) // no space needed
-        sp.text = "o "
-        precondition(!sp.scrollKey("j")) // only after the scroll command
-        // Volume mode: "vol " and "vol <app> " step the volume as keys are pressed.
-        sp.volumeKeys = { "" } // the default, whatever this Mac's Settings say
-        sp.text = "vol"
-        precondition(sp.typeDirection("j") && sp.text == "vol " && scrolled.last == .volume(app: nil, .step(-1)))
-        precondition(sp.typeDirection("k") && scrolled.last == .volume(app: nil, .step(1)))
-        precondition(!sp.typeDirection("h") && !sp.typeDirection("l") && sp.text == "vol ") // only down and up
-        sp.text = "vol google chrome "
-        precondition(sp.typeDirection("k") && sp.text == "vol google chrome " && scrolled.last == .volume(app: "google chrome", .step(1)))
-        sp.text = "vol set "
-        precondition(!sp.typeDirection("j")) // types as usual after set, m and out
-        sp.text = "vol saf"
-        precondition(!sp.typeDirection("l")) // inside a name
-        // Two keys of its own: only those (and arrows) step; h and l type an app name.
-        sp.volumeKeys = { "-=" }
-        sp.text = "vol"
-        precondition(sp.typeDirection("=") && sp.text == "vol " && scrolled.last == .volume(app: nil, .step(1)))
-        precondition(sp.typeDirection("-") && scrolled.last == .volume(app: nil, .step(-1)))
-        precondition(!sp.typeDirection("h") && !sp.typeDirection("j"))
-        sp.typeArrow("↓")
-        precondition(scrolled.last == .volume(app: nil, .step(-1)) && sp.text == "vol ")
-        sp.volumeKeys = { "all" } // both: h and j lower it, k and l raise it
-        precondition(sp.typeDirection("h") && scrolled.last == .volume(app: nil, .step(-1)))
-        precondition(sp.typeDirection("l") && scrolled.last == .volume(app: nil, .step(1)) && sp.text == "vol ")
-        sp.volumeKeys = { "" }
-        // Tab mode: "ts " switches tabs as left / right are pressed; up / down type as usual.
-        sp.text = "ts"
-        precondition(sp.typeDirection("l") && sp.text == "ts " && scrolled.last == .switchTab(next: true))
-        sp.typeArrow("←")
-        precondition(scrolled.last == .switchTab(next: false) && sp.text == "ts ")
-        precondition(!sp.tabKey("j") && !sp.tabKey("x"))
-        // Arrow mode: "ar " presses an arrow key for each direction key; other keys type as usual.
-        sp.text = "ar"
-        precondition(sp.typeDirection("j") && sp.text == "ar " && scrolled.last == .arrow(.bottom))
-        sp.typeArrow("←")
-        precondition(scrolled.last == .arrow(.left) && sp.text == "ar " && !sp.arrowKey("x"))
-        sp.text = "se"
-        precondition(sp.typeDirection("l") && sp.text == "se " && scrolled.last == .pressKeys(Command.selectKeys(.right)!))
-        precondition(sp.arrowKey("k") && scrolled.last == .pressKeys(Command.selectKeys(.top)!))
-        precondition(Command.parse("cp", d) == .keys(HotKey(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey), label: "⌘ C")))
-        let opt: CGEventFlags = [.maskNumericPad, .maskSecondaryFn, .maskAlternate, .maskShift]
-        let plain: CGEventFlags = [.maskNumericPad, .maskSecondaryFn]
-        let move: CGEventFlags = [.maskNumericPad, .maskSecondaryFn, .maskAlternate]
-        precondition(Command.parse("cp h", d) == .pressKeys([KeyPress(key: 123, flags: opt), KeyPress(key: 8, flags: .maskCommand), KeyPress(key: 124, flags: plain)]))
-        precondition(Command.parse("cpw h", d) == .pressKeys([KeyPress(key: 123, flags: move), KeyPress(key: 124, flags: opt), KeyPress(key: 8, flags: .maskCommand), KeyPress(key: 124, flags: plain)]))
-        precondition(Command.parse("cpw l", d) == .pressKeys([KeyPress(key: 124, flags: move), KeyPress(key: 123, flags: opt), KeyPress(key: 8, flags: .maskCommand), KeyPress(key: 123, flags: plain)]))
-        precondition(Command.parse("ds", d) == .pressKeys([KeyPress(key: 124, flags: [.maskNumericPad, .maskSecondaryFn])]))
-        precondition(Command.parse("ds h", d) == .pressKeys([KeyPress(key: 123, flags: [.maskNumericPad, .maskSecondaryFn])]))
-        precondition(Command.parse("ds j", d) == nil)
-        precondition(Command.parse("ls", d) == .pressKeys([KeyPress(key: 123, flags: [.maskNumericPad, .maskSecondaryFn, .maskCommand])]))
-        precondition(Command.parse("le", d) == .pressKeys([KeyPress(key: 124, flags: [.maskNumericPad, .maskSecondaryFn, .maskCommand])]))
-        precondition(Command.parse("cpw", d) == nil && Command.parse("cpw j", d) == nil)
-        precondition(Command.parse("cu →", d) == .pressKeys([KeyPress(key: 124, flags: opt), KeyPress(key: 7, flags: .maskCommand)]))
-        precondition(Command.parse("cuw →", d) == .pressKeys([KeyPress(key: 124, flags: move), KeyPress(key: 123, flags: opt), KeyPress(key: 7, flags: .maskCommand)]))
-        if case .pressKeys(let k) = Command.parse("cp j", d) { precondition(k.count == 4 && k.last?.key == 124) } else { preconditionFailure() }
-        precondition(Command.parse("cp a", d) == .pressKeys([KeyPress(key: 0, flags: .maskCommand), KeyPress(key: 8, flags: .maskCommand), KeyPress(key: 124, flags: plain)]))
-        precondition(Command.parse("cu a", d) == .pressKeys([KeyPress(key: 0, flags: .maskCommand), KeyPress(key: 7, flags: .maskCommand)]))
-        precondition(Command.parse("cp k", d) == Command.parse("cp j", d) && Command.parse("cp x", d) == nil)
-        precondition(Command.parse("sa", d) == .keys(HotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(cmdKey), label: "⌘ A")))
-        precondition(Command.parse("ar", d) == nil && Command.parse("ar h", d) == nil)
-        // Shift+Return on a slip ("ar i") clears it for the next command instead of beeping.
-        sp.text = "ar i"
-        sp.enter(continuing: true)
-        precondition(sp.text == "")
-        sp.text = "se "
-        // Return closes the bar without switching again; tn / tp still step one tab.
-        var tabClosed = false, tabSubmitted: [String] = []
-        sp.cancel = { tabClosed = true }
-        sp.submit = { tabSubmitted.append($0) }
-        sp.enter()
-        precondition(tabClosed && tabSubmitted.isEmpty && Command.parse("ts", d) == nil)
-        sp.text = "tp"
-        precondition(!sp.typeDirection("h") && sp.text == "tp") // h types as usual after tp
-        // Pointer: "mo " halves the screen per key, "ms " steps, uppercase nudges, Return clicks.
-        precondition(Command.parse("mo", d) == .click(right: false, count: 1) && Command.parse("ms r", d) == .click(right: true, count: 1))
-        precondition(Command.parse("mo 2", d) == .click(right: false, count: 2) && Command.parse("mo x", d) == nil)
-        let ctrlC = HotKey(keyCode: 8, modifiers: UInt32(controlKey), label: "⌃ C")
-        let ghostty = [CommandDef(id: "a", trigger: "cp", shortcut: ctrlC), CommandDef(id: "b", trigger: "cl", shortcut: ctrlC)] + d
-        precondition(Command.parse("cp", ghostty) == .keys(ctrlC) && Command.parse("cp x", ghostty) == nil)
-        precondition(Command.parse("cl", ghostty) == .keys(ctrlC)) // the app's trigger wins over a built-in
-        precondition(Command.parse("cp", d) != .keys(ctrlC)) // elsewhere cp is the built-in Copy
-        precondition(ctrlC.eventFlags == .maskControl)
-        precondition(HotKey(keyCode: 0, modifiers: UInt32(cmdKey | shiftKey), label: "").eventFlags == [.maskCommand, .maskShift])
-        precondition(ghostty[0].title == HotKey.display("⌃ C") && CommandDef(id: "a", trigger: "cp", name: "Close process").title == "Close process")
-        precondition(Updater.isNewer("0.3.0", than: "0.2.0") && Updater.isNewer("0.10.0", than: "0.9.1"))
-        precondition(!Updater.isNewer("0.2.0", than: "0.2.0") && !Updater.isNewer("0.2", than: "0.2.0") && !Updater.isNewer("0.1.9", than: "0.2.0"))
-        let rel = #"{"tag_name":"v0.3.0","html_url":"https://github.com/POSTTTT/Normalcy/releases/tag/v0.3.0","assets":[{"name":"notes.txt","browser_download_url":"https://github.com/x"},{"name":"Normalcy-0.3.0.zip","browser_download_url":"https://github.com/POSTTTT/Normalcy/releases/download/v0.3.0/Normalcy-0.3.0.zip"}]}"#
-        precondition(Updater.parse(Data(rel.utf8))?.version == "0.3.0" && Updater.parse(Data(rel.utf8))?.zip.lastPathComponent == "Normalcy-0.3.0.zip")
-        precondition(Updater.parse(Data(rel.replacingOccurrences(of: "https://github.com/POSTTTT", with: "http://evil.example").utf8)) == nil)
-        precondition(Updater.parse(Data("{}".utf8)) == nil)
-        let hp = Palette()
-        hp.defs = { d }
-        var clicked: [Command] = []
-        hp.clickHint = { clicked.append($0) }
-        hp.loadHints = { [CGRect(x: 100, y: 50, width: 20, height: 10), CGRect(x: 0, y: 0, width: 40, height: 20)] }
-        hp.text = "cl "
-        precondition(hp.hints.map(\.label) == ["a", "s"] && hp.hints[0].frame.minY == 0) // top first
-        hp.text = "cl q"
-        precondition(hp.text == "cl " && clicked.isEmpty) // no such label: key dropped
-        hp.text = "cl s"
-        precondition(clicked == [.clickAt(CGPoint(x: 110, y: 55), right: false, count: 1)])
-        hp.text = "cl r"
-        precondition(hp.visibleHints.count == 2) // r is a right-click, not a label
-        hp.text = "cl ra"
-        precondition(clicked.last == .clickAt(CGPoint(x: 20, y: 10), right: true, count: 1))
-        hp.text = "cl 2a"
-        precondition(clicked.last == .clickAt(CGPoint(x: 20, y: 10), right: false, count: 2))
-        hp.text = ""
-        precondition(hp.hints.isEmpty)
-        var ran: [String] = []
-        hp.submitContinuing = { ran.append($0) }
-        for t in ["s ", "re ", "cl ", "cl a"] {
-            hp.text = t
-            hp.enter(continuing: true)
-            precondition(hp.text == "" && ran.isEmpty, t) // Shift+Enter finishes the mode, bar stays
-        }
-        hp.text = "d 0"
-        hp.enter(continuing: true)
-        precondition(ran == ["d 0"] && hp.text == "") // a wrong argument still goes through to beep, then clears
-        let many = Palette.labeled((0..<30).map { CGRect(x: CGFloat($0), y: 0, width: 1, height: 1) })
-        precondition(many.count == 30 && many[0].label == "aa" && many[9].label == "sa" && Set(many.map(\.label)).count == 30)
-        precondition(Palette.labeled([]).isEmpty)
-        let pt = Palette()
-        pt.defs = { d }
-        pt.pointerStep = { 50 }
-        pt.pointerPreview = { true }
-        pt.pointerKeys = { "" }
-        var moved: [Command] = []
-        pt.live = { moved.append($0) }
-        pt.screen = CGRect(x: 0, y: 100, width: 1000, height: 800)
-        pt.text = "mo"
-        precondition(pt.typeDirection("l") && pt.text == "mo " && pt.pointerArea == CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
-        precondition(moved.last == .pointerTo(CGPoint(x: 750, y: 500)))
-        precondition(pt.pointerKey("k") && pt.pointerArea == CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5))
-        precondition(pt.layoutPreview == pt.pointerArea)
-        pt.pointerPreview = { false }
-        precondition(pt.layoutPreview == nil)
-        pt.pointerPreview = { true }
-        precondition(pt.pointerKey("H") && moved.last == .pointerBy(CGSize(width: -10, height: 0)))
-        precondition(pt.pointerKey(" ") && pt.text == "mo " && pt.pointerArea == CGRect(x: 0, y: 0, width: 1, height: 1))
-        precondition(moved.last == .pointerTo(CGPoint(x: 500, y: 500)))
-        precondition(pt.pointerKey("k") && pt.pointerArea == CGRect(x: 0, y: 0, width: 1, height: 0.5))
-        pt.enter()
-        precondition(pt.pointerArea == CGRect(x: 0, y: 0, width: 1, height: 1))
-        pt.text = "mo "
-        precondition(pt.pointerKey("h") && pt.pointerArea.width == 0.5)
-        pt.escape()
-        precondition(pt.text == "" && pt.pointerArea == CGRect(x: 0, y: 0, width: 1, height: 1)) // Esc starts over too
-        pt.text = "ms "
-        precondition(pt.pointerKey("j") && moved.last == .pointerBy(CGSize(width: 0, height: 50)))
-        precondition(!pt.pointerKey("x"))
-        pt.text = "s "
-        precondition(!pt.pointerKey("j")) // only after a pointer command
-        // mo / ms with their own keys (W A S D): those move, h j k l are typed as usual.
-        pt.pointerKeys = { "aswd" }
-        pt.text = "mo"
-        precondition(pt.typeDirection("d") && pt.text == "mo " && pt.pointerArea == CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
-        precondition(pt.pointerKey("w") && pt.pointerArea == CGRect(x: 0.5, y: 0, width: 0.5, height: 0.5))
-        precondition(!pt.pointerKey("l") && pt.pointerKey("→")) // arrows always work
-        precondition(pt.pointerKey("S") && moved.last == .pointerBy(CGSize(width: 0, height: 10)))
-        pt.text = "mwd"
-        precondition(pt.typeDirection("h") && pt.text == "mwd h") // other commands keep the window keys
-        pt.pointerKeys = { "" }
-        // Resizes preview where the window will go.
-        let rp = Palette()
-        rp.defs = { d }
-        rp.steps = { ResizeSteps() }
-        rp.screen = CGRect(x: 0, y: 0, width: 1000, height: 1000)
-        rp.window = CGRect(x: 100, y: 100, width: 400, height: 400)
-        rp.text = "re l"
-        precondition(rp.layoutPreview == CGRect(x: 0.1, y: 0.1, width: 0.45, height: 0.4))
-        rp.text = "o Safari"
-        precondition(rp.layoutPreview == nil) // resizing isn't a place for a new tab window
-        // A window that kept its size is centered in the target area, and stays on screen.
-        let screen = CGRect(x: 0, y: 25, width: 1000, height: 800)
-        precondition(App.center(CGSize(width: 400, height: 300), in: screen, bounds: screen) == CGPoint(x: 300, y: 275))
-        precondition(App.center(CGSize(width: 400, height: 300), in: CGRect(x: 0, y: 25, width: 500, height: 800), bounds: screen) == CGPoint(x: 50, y: 275))
-        precondition(App.center(CGSize(width: 600, height: 900), in: CGRect(x: 500, y: 25, width: 500, height: 800), bounds: screen) == CGPoint(x: 400, y: 25))
-        // Smooth scroll frames add up to the whole distance and stop.
-        var left: CGFloat = -263, frames = 0
-        while App.scrollPart(left) != 0 { left -= CGFloat(App.scrollPart(left)); frames += 1 }
-        precondition(abs(left) < 1 && frames < 40)
-        // "t " lists every window under its desktop, filtered by app name or title; direction keys
-        // move around the grid and Enter switches to the highlighted window.
-        let ap = Palette()
-        ap.defs = { d }
-        ap.volumeKeys = { "" }
-        ap.apps = ["Discord", "Safari", "Safari Technology Preview", "Slack"].map { AppItem(name: $0) }
-        ap.windows = [WindowItem(id: 1, pid: 1, app: "Discord", group: "Desktop 1"),
-                      WindowItem(id: 2, pid: 2, app: "Safari", title: "Apple", group: "Desktop 1"),
-                      WindowItem(id: 3, pid: 2, app: "Safari", title: "GitHub", group: "Desktop 2"),
-                      WindowItem(id: 4, pid: 3, app: "Slack", group: "Full Screen")]
-        var picked: String?, pickedWindow: CGWindowID?
-        ap.submit = { picked = $0 }
-        ap.pickWindow = { w, _ in pickedWindow = w.id }
-        ap.text = "t "
-        precondition(ap.windowMatches?.count == 4 && ap.appMatches == nil)
-        precondition(Palette.gridRows(ap.windowMatches!) == [[0, 1], [2], [3]])
-        precondition(ap.typeDirection("j") && ap.selected == 2 && ap.text == "t ") // down a row, not typed
-        precondition(ap.typeDirection("k") && ap.selected == 0)
-        precondition(ap.typeDirection("l") && ap.selected == 1)
-        precondition(ap.typeDirection("j") && ap.selected == 2) // the row below is shorter
-        precondition(ap.typeDirection("l") && ap.selected == 3 && !ap.typeDirection("x"))
-        ap.text = "t git"
-        precondition(ap.windowMatches?.map(\.id) == [3]) // by title
-        ap.text = "t saf"
-        precondition(ap.windowMatches?.map(\.id) == [2, 3])
-        ap.move(1)
-        ap.text = "t saf" // same text written back on a redraw keeps the highlight
-        ap.enter()
-        precondition(pickedWindow == 3)
-        ap.previousWindow = 3
-        ap.text = "t "
-        precondition(ap.selected == 2) // starts on the previous window, like Cmd+Tab
-        ap.text = "t s"
-        precondition(ap.selected == 0) // a name typed: the best match
-        ap.previousWindow = nil
-        ap.text = "t"
-        precondition(ap.typeDirection("l") && ap.text == "t l" && ap.windowMatches == nil) // still the nearest window
-        ap.text = "o saf"
-        ap.installed = [AppItem(name: "Safari", path: "/Applications/Safari.app"), AppItem(name: "Slack", path: "/Applications/Slack.app")]
-        precondition(ap.appMatches?.map(\.name) == ["Safari"]) // o lists installed apps
-        ap.text = "o a sl"
-        precondition(ap.appMatches?.map(\.name) == ["Slack"]) // "o a" = "o"
-        var searched: [String] = []
-        ap.searchFiles = { name, folders, done in searched.append(name + (folders ? "/" : "")); done([AppItem(name: "r.pdf", path: "/tmp/r.pdf")]) }
-        ap.text = "o fi "
-        precondition(ap.appMatches == nil && searched.isEmpty) // waits for a name
-        ap.text = "o fi r"
-        ap.text = "o fo do"
-        precondition(searched == ["r", "do/"] && ap.appMatches?.map(\.name) == ["r.pdf"])
-        precondition(Command.parse("o fi /tmp/r.pdf", d) == .openPath("/tmp/r.pdf") && Command.parse("o fi r", d) == nil)
-        precondition(Command.parse("o a Safari", d) == .open("Safari") && Command.parse("o fig", d) == .open("fig"))
-        ap.text = "o saf"
-        ap.enter()
-        precondition(picked == "o Safari")
-        ap.outputs = ["AirPods", "MacBook Pro Speakers"].map { AppItem(name: $0) }
-        ap.currentOutput = { $0 == nil ? "MacBook Pro Speakers" : "AirPods" }
-        ap.text = "vol out "
-        precondition(ap.appMatches?.map(\.current) == [false, true])
-        ap.text = "vol safari out "
-        precondition(ap.appMatches?.map(\.current) == [true, false])
-        ap.text = "vol out m"
-        precondition(ap.appMatches?.map(\.name) == ["MacBook Pro Speakers"])
-        ap.enter()
-        precondition(picked == "vol out MacBook Pro Speakers")
-        ap.text = "vol google chrome out "
-        precondition(ap.appMatches?.count == 2)
-        ap.enter()
-        precondition(picked == "vol google chrome out AirPods")
-        ap.text = "vol set 5"
-        precondition(ap.appMatches == nil)
-        ap.text = "vol saf"
-        precondition(ap.appMatches?.map(\.name) == ["Safari", "Safari Technology Preview"] && ap.appMatches?.first?.pid == 0)
-        ap.enter()
-        precondition(ap.text == "vol Safari ") // filled in, ready for h j k l
-        ap.text = "vol "
-        precondition(ap.appMatches == nil) // the list waits for a name
-        var asked: [String?] = []
-        ap.volumeInfo = { asked.append($0); return nil }
-        for t in ["vol", "vol ", "vol se", "vol saf", "vol google chrome j", "vol out a", "t saf"] { ap.text = t; _ = ap.volumeShown }
-        // Picking a window to fill the space left: the bar shows only the name typed, no "t" or options.
-        ap.text = "t "
-        ap.fill = CGRect(x: 0.5, y: 0, width: 0.5, height: 1)
-        precondition(ap.shownText == "" && ap.argPlaceholder == nil)
-        ap.text = "t saf"
-        precondition(ap.shownText == "saf" && ap.fill != nil)
-        ap.text = ""
-        precondition(ap.fill == nil && ap.shownText == "")
-        ap.text = "re hhh"
-        precondition(ap.shownText == "re")
-        ap.text = "re "
-        precondition(ap.shownText == "re ")
-        precondition(asked == [nil, nil, nil, "saf", "google chrome"]) // not after "vol out" (levels are in the list) or b
-        ap.text = "d 2"
-        precondition(ap.appMatches == nil) // only after b, o and vol out
-        precondition(App.installedApps().contains { $0.name == "Safari" })
-        // Discarding input: Ctrl+W drops a word, Esc clears before it closes.
-        let e = Palette()
-        var closed = false
-        e.cancel = { closed = true }
-        e.text = "re ←↑→ "
-        e.deleteWord()
-        precondition(e.text == "re ")
-        e.deleteWord()
-        precondition(e.text == "")
-        e.text = "o Saf"
-        e.escape()
-        precondition(e.text == "" && !closed)
-        e.escape()
-        precondition(closed)
-        // Every default trigger is unique.
-        precondition(Set(d.map(\.trigger)).count == d.count)
-        regressionTest()
-        print("selftest ok")
-    }
-
-    // One check or more per bug fixed, so none comes back.
-    static func regressionTest() {
-        let d = CommandDef.defaults
-        func palette(_ text: String = "") -> Palette {
-            let p = Palette()
-            p.defs = { d }
-            p.volumeKeys = { "" }
-            p.pointerKeys = { "" }
-            p.text = text
-            return p
-        }
-        // Apps whose names start with an invisible mark.
-        var ran: [String] = [], sent: [Command] = []
-        let v = palette()
-        v.submit = { ran.append($0) }
-        v.live = { sent.append($0) }
-        v.apps = ["\u{200E}WhatsApp", "Microsoft Outlook", "Outlook"].map { AppItem(name: $0) }
-        v.windows = [WindowItem(id: 1, pid: 1, app: "\u{200E}WhatsApp", group: "Desktop 1"), WindowItem(id: 2, pid: 2, app: "Keynote", group: "Desktop 1")]
-        v.installed = v.apps
-        for t in ["vol wh", "o wh", "o a wh"] { v.text = t; precondition(v.appMatches?.count == 1, t) }
-        v.text = "t wh"
-        precondition(v.windowMatches?.map(\.id) == [1])
-        // An app starting with "out" is filled in, not taken for "vol out".
-        v.text = "vol outl"
-        v.enter()
-        precondition(v.text == "vol Outlook " && ran.isEmpty, "vol outl")
-        // A capital is a name, even of a direction key, and keeps the fill picker going.
-        v.text = "t "
-        v.fill = CGRect(x: 0, y: 0, width: 0.5, height: 1)
-        v.text = "t K"
-        precondition(v.windowMatches?.map(\.id) == [2] && v.fill != nil, "t K")
-        // Picking a desktop from a full-screen app, which has no desktop number.
-        for (key, n) in [("l", 1), ("h", 3)] {
-            let p = palette("d ")
-            p.desktopInstant = { false }
-            p.desktops = Desktops(ids: [10, 20, 30], currentID: 99)
-            precondition(p.desktopKey(key) && p.desktopTarget == n, "full-screen d " + key)
-        }
-        // mo and ms name their own keys.
-        let own = palette("mo ")
-        own.pointerKeys = { "aswd" }
-        precondition(own.argPlaceholder?.hasPrefix("a s w d  move") == true, "mo hint")
-        // Commands without an argument refuse one.
-        for a in Action.allCases where a.argHint == nil {
-            precondition(Command.parse(a.defaultTrigger, d) != nil && Command.parse(a.defaultTrigger + " xyz", d) == nil, a.rawValue)
-        }
-        for t in ["o fi ", "o fo ", "o a "] { precondition(Command.parse(t, d) == nil, t) }
-        precondition(Command.parse("o fi", d) == .open("fi"))
-        // A second space after "se".
-        v.text = "se  "
-        precondition(v.arrowKey("l") && sent.last == .pressKeys(Command.selectKeys(.right)!), "se with two spaces")
-        // Up and down aren't added to commands that only go sideways.
-        for t in ["d", "mwd", "ts", "cpw", "cuw", "ds"] {
-            v.text = t
-            precondition(!v.typeDirection("j") && v.text == t, t + " + j")
-        }
-        // Shrinking stops at 100 points.
-        let small = App.resized(CGRect(x: 0, y: 0, width: 105, height: 300), .resize(-1), bounds: CGRect(x: 0, y: 0, width: 1000, height: 1000), steps: ResizeSteps())!
-        precondition(small.width == 100 && small.height < 300, "shrink")
-        // "cl " reads the window once, also with nothing to label, and labels more than 81.
-        var loads = 0
-        let c = palette()
-        c.loadHints = { loads += 1; return [] }
-        for t in ["cl ", "cl a", "cl as"] { c.text = t }
-        precondition(loads == 1, "cl loads")
-        c.text = ""
-        c.text = "cl "
-        precondition(loads == 2, "cl reloads")
-        let labels = Palette.labeled((0..<200).map { CGRect(x: CGFloat($0), y: 0, width: 1, height: 1) }).map(\.label)
-        precondition(Set(labels).count == 200 && labels.allSatisfy { $0.count == 3 }, "cl labels")
-        // Only words made of directions are shortened.
-        for t in ["2000", "www.apple.com"] { precondition(Palette.spacedArrows(t) == t, t) }
-        precondition(Palette.spacedArrows("mt hhh") == "mt h×3")
-        // Arrows and corners still find their command after a space.
-        for (t, id) in [("← ", "left"), ("kh ", "topLeft")] { precondition(palette(t).matches.map(\.id) == [id], t) }
-        // Prereleases come before their release.
-        precondition(!Updater.isNewer("0.9.0-beta.1", than: "0.9.0"), "beta")
-        precondition(Updater.isNewer("0.9.0", than: "0.9.0-beta.1") && Updater.isNewer("0.9.0-beta.10", than: "0.9.0-beta.2")
-                     && Updater.isNewer("0.9.0-beta.1", than: "0.8.0"), "beta order")
-        func release(_ page: String, _ zip: String) -> Data {
-            Data(#"{"tag_name":"v1.0.0","html_url":"\#(page)","assets":[{"name":"Normalcy-1.0.0.zip","browser_download_url":"\#(zip)"}]}"#.utf8)
-        }
-        let ours = "https://github.com/POSTTTT/Normalcy/releases/x"
-        precondition(Updater.parse(release(ours, ours)) != nil)
-        for bad in ["file:///Applications", "http://github.com/POSTTTT/Normalcy/x", "https://github.com/evil/Normalcy/x"] {
-            precondition(Updater.parse(release(bad, ours)) == nil && Updater.parse(release(ours, bad)) == nil, bad)
-        }
-        // NEW API
-        precondition(App.match("whats", in: ["Safari", "\u{200E}WhatsApp"]) == 1 && App.match("safari", in: ["Safari Technology Preview", "Safari"]) == 1)
-        // Direction keys set one at a time swap instead of doubling up.
-        var keys = d
-        for (a, k) in [(Action.left, "j"), (.bottom, "K"), (.top, "i"), (.right, "l")] { keys = CommandDef.setDirection(a, to: k, in: keys) }
-        precondition(keys == CommandDef.setDirections(["j", "k", "i", "l"], in: d))
-        // vol's own keys work on Return too, and Shift's.
-        precondition(Command.parse("vol ==", d, volumeKeys: "-=") == .volume(app: nil, .step(2)))
-        precondition(Command.parse("vol l", d, volumeKeys: "all") == .volume(app: nil, .step(1)))
-        v.volumeKeys = { "<>" }
-        v.text = "vol"
-        precondition(v.typeDirection(">") && sent.last == .volume(app: nil, .step(1)))
-        // Shift+Return in the window grid asks to keep the bar.
-        var kept: [Bool] = []
-        v.pickWindow = { kept.append($1) }
-        for c in [true, false] { v.text = "t key"; v.enter(continuing: c) }
-        precondition(kept == [true, false])
-        // The file search stops once no file is being looked for, or the bar closes (clearing the text).
-        var searching = false
-        v.searchFiles = { _, _, _ in searching = true }
-        v.stopFileSearch = { searching = false }
-        for t in ["o fi ", "o saf", ""] {
-            v.text = "o fi r"
-            precondition(searching)
-            v.text = t
-            precondition(!searching)
-        }
-        App.searchFiles("normalcy-selftest", folders: false) { _ in }
-        App.searchFiles("normalcy-selftest", folders: true) { _ in }
-        App.stopFileSearch()
-        precondition(App.fileSearch == nil)
-        // One app's volume: 0 keeps it muted, anything else unmutes, and steps reach exactly 0.
-        var level = AppLevel()
-        for _ in 0..<20 { level.apply(.step(-1)) }
-        precondition(level.gain == 0)
-        level.apply(.mute)
-        level.apply(.step(-1))
-        level.apply(.set(0))
-        precondition(level.muted && level.heard == 0)
-        level.apply(.step(1))
-        precondition(!level.muted && level.heard == 0.05)
-        // The fill picker's panel stays wide enough for the grid, and on screen.
-        let mac = NSRect(x: 0, y: 0, width: 1440, height: 800)
-        precondition(App.fillPanel(NSRect(x: 0, y: 0, width: 480, height: 800), in: mac).minX == 0)
-        precondition(App.fillPanel(NSRect(x: 960, y: 0, width: 480, height: 800), in: mac) == NSRect(x: 840, y: 0, width: 600, height: 800))
-        precondition(App.sameSize(CGSize(width: 480, height: 800), CGSize(width: 480.33, height: 800)) && !App.sameSize(.zero, CGSize(width: 2, height: 0)))
-        precondition(App.mainMenu().items.map { $0.submenu?.title } == ["", "Edit", "Window"])
-        let shortcuts = App.mainMenu().items.flatMap { $0.submenu?.items ?? [] }.map(\.keyEquivalent)
-        precondition(Set(shortcuts) == ["z", "Z", "x", "c", "v", "a", "w", "m"])
-        // Starting a second shortcut recorder ends the first, whose button can't stop the second.
-        let store = Store.shared, one = UUID(), two = UUID()
-        store.startRecording(one) { _ in }
-        store.startRecording(two) { _ in }
-        store.stopRecording(one)
-        precondition(store.recorder == two)
-        store.stopRecording(two)
-        precondition(store.recorder == nil)
-        // An update's folder goes, whether it worked or not.
-        let fm = FileManager.default, tmp = fm.temporaryDirectory
-        let dir = tmp.appendingPathComponent("NormalcySelftest-\(UUID().uuidString)"), from = dir.appendingPathComponent("new")
-        try! fm.createDirectory(at: from, withIntermediateDirectories: true)
-        try! Data("old".utf8).write(to: dir.appendingPathComponent("app"))
-        try! Data("new".utf8).write(to: from.appendingPathComponent("app"))
-        try! Updater.replace(dir.appendingPathComponent("app"), with: from.appendingPathComponent("app"))
-        precondition(try! String(contentsOf: dir.appendingPathComponent("app"), encoding: .utf8) == "new" && !fm.fileExists(atPath: from.path))
-        let zip = dir.appendingPathComponent("other.zip")
-        try! Process.run(URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-c", "-k", dir.appendingPathComponent("app").path, zip.path]).waitUntilExit()
-        let folders = { Set(try! fm.contentsOfDirectory(atPath: tmp.path).filter { $0.hasPrefix("NormalcyUpdate-") }) }
-        let before = folders()
-        precondition((try? Updater.unpack(zip, Updater.Release(version: "1", zip: zip, page: zip))) == nil && folders() == before)
-        try! fm.removeItem(at: dir)
-        // Closing the bar drops a refocus still waiting from Shift+Return.
-        _ = NSApplication.shared
-        app.continuing = true
-        app.scheduleRefocus(after: 60)
-        app.hide()
-        precondition(!app.continuing && app.pendingRefocus?.isCancelled == true)
-        // Nor does the bar take focus back while a window is still being dragged or brought forward.
-        app.pendingRefocus = nil
-        app.dragging = true
-        app.scheduleRefocus(after: 60)
-        precondition(app.pendingRefocus == nil)
-        app.dragging = false
-        let raise = DispatchWorkItem {}
-        app.pendingFocus = raise
-        app.scheduleRefocus(after: 60)
-        precondition(app.pendingRefocus == nil)
-        app.hide()
-        precondition(raise.isCancelled && app.pendingFocus == nil)
-    }
-}
+    }}

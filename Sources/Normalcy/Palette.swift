@@ -33,7 +33,7 @@ final class Palette: ObservableObject {
     // The highlight goes back to the top only when the text really changes: the text field
     // also writes back the same value when the view redraws (e.g. a preview arriving).
     // Any change also gives mo the whole screen again: keys inside mo never change the text.
-    @Published var text = "" { didSet { if text != oldValue { selected = initialSelection; desktopPick = nil; pointerArea = CGRect(x: 0, y: 0, width: 1, height: 1); updateHints(); updateFiles(); if fill != nil, windowMatches == nil { fill = nil } } } }
+    @Published var text = "" { didSet { if text != oldValue { selected = initialSelection; desktopPick = nil; pointerArea = CGRect(x: 0, y: 0, width: 1, height: 1); updateHints(); updateFiles() } } }
     var live: (Command) -> Void = { _ in }
     @Published var apps: [AppItem] = [] // running apps, by name; refreshed when the bar opens
     var installed: [AppItem] = [] // apps in the Applications folders, by name
@@ -45,9 +45,12 @@ final class Palette: ObservableObject {
     var currentOutput: (String?) -> String? = App.currentOutput // the Mac's, or that app's
     @Published var windows: [WindowItem] = [] // every window on every desktop, for "b "; refreshed when the bar opens
     @Published var windowShots: [CGWindowID: NSImage] = [:] // window -> its picture, taken when the grid shows
+    @Published var shotRound = 0 // bumped when the pictures are dropped, so the grid asks for new ones
     var loadShots: ([CGWindowID]) -> Void = { _ in }
     var pickWindow: (WindowItem, Bool) -> Void = { _, _ in } // window, keep the bar open?
-    @Published var fill: CGRect? // after a half: the area left, which the window picked from "b " goes to
+    // After a window was placed: the area left, which the window picked goes to. While it's set the
+    // bar only picks a window, and the text is only the name typed to narrow the list.
+    @Published var fill: CGRect? { didSet { if fill != oldValue { selected = initialSelection } } }
     var previousWindow: CGWindowID? // the one used before the front one; "b " starts on it, like Cmd+Tab
     @Published var selected = 0
     @Published var focusToken = 0 // bumped on every show to refocus the field
@@ -91,7 +94,7 @@ final class Palette: ObservableObject {
     // Desktop number the typed argument points at ("2", or "h"/"l" relative to the current one).
     // Screen area (fractions, top-left origin) the typed or highlighted window command would use.
     var layoutPreview: CGRect? {
-        if let fill, windowMatches != nil { return fill }
+        if let fill { return fill }
         if pointerMode == .pointer { return pointerPreview() && (pointerArea.width < 1 || pointerArea.height < 1) ? pointerArea : nil }
         switch parse(text) {
         case .layout(let r): return r
@@ -157,14 +160,21 @@ final class Palette: ObservableObject {
         return out
     }
 
-    // What the bar shows of the text: while picking a window to fill the space left, only the
-    // name typed to narrow it, not the switch command it runs on. After "re " and keys, only "re":
-    // the box on screen already shows where the window goes.
+    // What the bar shows of the text. After "re " and keys, only "re": the box on screen already
+    // shows where the window goes.
     var shownText: String {
-        if fill != nil { return String(text.drop { $0 != " " }.drop { $0 == " " }) }
+        if fill != nil { return text }
         let words = text.split(separator: " ")
         if words.count > 1, Command.lookup(String(words[0]), in: defs())?.id == Action.resize.rawValue { return String(words[0]) }
         return text
+    }
+
+    var fillTitle: String? { fill.map(Command.fillTitle) }
+
+    // The window highlighted in the fill picker, which would go to the space left.
+    var fillPick: WindowItem? {
+        guard fill != nil, let list = windowMatches, list.indices.contains(selected) else { return nil }
+        return list[selected]
     }
 
     // Name of the argument the typed command expects, once the command and a space are in.
@@ -375,6 +385,8 @@ final class Palette: ObservableObject {
     // space too, so "d" + h becomes "d h" and "s" + j scrolls at once. Skipped when the typed
     // text plus the key starts another trigger. Returns false when the key should be typed as usual.
     func typeDirection(_ key: String) -> Bool {
+        // The fill picker only moves the highlight; with nothing to move over, an arrow isn't a name.
+        if fill != nil { return gridKey(key) || Command.arrowAction(key) != nil }
         let defs = defs()
         if scrollKey(key) || tabKey(key) || desktopKey(key) || arrowKey(key) || pointerKey(key) || volumeKey(key) || gridKey(key) { return true }
         guard let head = defs.first(where: { $0.enabled && $0.names.contains(text) }).flatMap({ Action(rawValue: $0.id) }) else { return false }
@@ -414,8 +426,9 @@ final class Palette: ObservableObject {
         return out
     }
 
-    // Esc discards what's typed first; with nothing typed, it closes the bar.
-    func escape() { if text.isEmpty { cancel() } else { text = "" } }
+    // Esc discards what's typed first; with nothing typed, it closes the bar. In the fill picker
+    // nothing typed but the name, so an empty name means skip: cancel decides what comes next.
+    func escape() { if text.trimmingCharacters(in: .whitespaces).isEmpty { cancel() } else { text = "" } }
 
     // Ctrl+W: drop the last word, keeping the space before it, so "re ←↑→" becomes "re ".
     func deleteWord() {
@@ -493,22 +506,28 @@ final class Palette: ObservableObject {
         }
     }
 
-    // After the switch command and a space ("b ", "b saf"): every window on every desktop whose
-    // app name starts with what's typed, or whose title has it.
+    // After the switch command and a space ("b ", "b saf"): every window on every desktop where each
+    // word typed starts a word of the app's name or is somewhere in the title: "saf docs".
     var windowMatches: [WindowItem]? {
-        let s = text.drop { $0 == " " }
-        guard let sp = s.firstIndex(of: " "),
-              Command.lookup(String(s[..<sp]), in: defs())?.id == Action.focus.rawValue else { return nil }
-        let typed = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces)
-        if Command.direction(typed, in: defs()) != nil { return nil } // "b h": the nearest window that way; "b H" is a name
-        let q = typed.lowercased()
-        return windows.filter { q.isEmpty || $0.app.plain.lowercased().hasPrefix(q) || $0.title.lowercased().contains(q) }
+        var name = text
+        if fill == nil {
+            let s = text.drop { $0 == " " }
+            guard let sp = s.firstIndex(of: " "),
+                  Command.lookup(String(s[..<sp]), in: defs())?.id == Action.focus.rawValue else { return nil }
+            name = s[s.index(after: sp)...].trimmingCharacters(in: .whitespaces)
+            if Command.direction(name, in: defs()) != nil { return nil } // "b h": the nearest window that way; "b H" is a name
+        }
+        let words = name.lowercased().split(separator: " ")
+        return windows.filter { w in
+            let app = w.app.plain.lowercased().split(separator: " "), title = w.title.lowercased()
+            return words.allSatisfy { q in app.contains { $0.hasPrefix(q) } || title.contains(q) }
+        }
     }
 
     // Where the highlight starts: on the previous window once "b " is typed, before any name;
     // otherwise the top.
     var initialSelection: Int {
-        guard text.split(separator: " ").count == 1, let list = windowMatches else { return 0 }
+        guard nameEmpty, let list = windowMatches else { return 0 }
         return list.firstIndex { $0.id == previousWindow } ?? 0
     }
 
@@ -529,8 +548,10 @@ final class Palette: ObservableObject {
     // In the window grid, direction keys move the highlight and are never typed: arrows always,
     // h j k l only before a name is typed ("b " + l, while "b" + l is still the nearest window).
     func gridKey(_ key: String) -> Bool {
+        let arrow = Command.arrowAction(key) != nil
+        // A lone window has nowhere to move to, so a letter is the start of a name.
         guard let list = windowMatches, !list.isEmpty, let dir = Command.direction(key, in: defs()),
-              Command.arrowAction(key) != nil || text.split(separator: " ").count == 1 else { return false }
+              arrow || nameEmpty && list.count > 1 else { return false }
         let rows = Self.gridRows(list)
         let r = rows.firstIndex { $0.contains(selected) } ?? 0, c = rows[r].firstIndex(of: selected) ?? 0
         switch dir {
@@ -542,6 +563,11 @@ final class Palette: ObservableObject {
         return true
     }
 
+    // No window name typed yet: "b " (or "b" alone), or nothing in the fill picker.
+    var nameEmpty: Bool {
+        fill == nil ? text.split(separator: " ").count == 1 : text.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
     func move(_ by: Int) {
         let n = windowMatches?.count ?? appMatches?.count ?? matches.count
         if n > 0 { selected = (selected + by + n) % n }
@@ -551,6 +577,8 @@ final class Palette: ObservableObject {
     // commands that need an argument get their trigger filled in, the rest run.
     // Shift+Enter does the same but keeps going: the bar comes back for another command.
     func enter(continuing: Bool = false) {
+        // Nothing else runs from the fill picker, also when no window has the name typed.
+        if fill != nil { return fillPick.map { pickWindow($0, continuing) } ?? NSSound.beep() }
         let volume = volumeParts(text.split(separator: " ").dropFirst().joined(separator: " ")) // only looked at after vol
         let run = continuing ? submitContinuing : submit
         // "vol saf": Return fills in the highlighted app, ready for h j k l, set, m or out.
@@ -623,19 +651,20 @@ struct PaletteView: View {
                         // Full width, so the pill stays centered under the notch when the desktop
                         // strip or list below widens the stack; only its own width animates.
                         .frame(maxWidth: .infinity)
-                    content
+                    content(g.size.height)
                 } else if minimal || glow {
                     // Still receives the typing; only the letter squares below show it.
                     field.frame(width: 1, height: 1).opacity(0)
                     if position == .top { keys }
-                    content
-                    if position != .top, !glow || store.glowKeys { keys }
+                    content(g.size.height)
+                    // The fill picker's name has nowhere else to show, so its keys always do.
+                    if position != .top, !glow || store.glowKeys || model.fill != nil { keys }
                 } else {
                     field
                         .padding(.horizontal, 24)
                         .frame(height: 60)
                         .glass(Capsule())
-                    content
+                    content(g.size.height)
                 }
             }
             // Entrance: grows from the edge it's anchored to; Reduce Motion keeps only the fade.
@@ -649,6 +678,8 @@ struct PaletteView: View {
             .scaleEffect(model.visible || reduceMotion ? 1 : 0.97, anchor: alignment.unitPoint)
             .padding(.horizontal, 20).padding(.bottom, 20) // room for the shadow
             .padding(.top, atNotch ? 0 : 20)
+            // In the fill picker, clear of the area's name, which the preview shows at its top.
+            .padding(.top, model.fill != nil ? 44 : 0)
             .padding(.top, position == .top && !island ? g.size.height * 0.15 : 0)
             .padding(.bottom, position == .bottom ? g.size.height * 0.08 : 0)
             .frame(width: g.size.width, height: g.size.height, alignment: alignment)
@@ -659,7 +690,7 @@ struct PaletteView: View {
     }
 
     var field: some View {
-        TextField("Type a command", text: $model.text)
+        TextField(model.fillTitle.map { $0 + " — filter windows" } ?? "Type a command", text: $model.text)
             .textFieldStyle(.plain)
             .font(.system(size: 22))
             .focused($focused)
@@ -678,6 +709,7 @@ struct PaletteView: View {
                 case "p" where press.modifiers.contains(.control): model.move(-1)
                 case .return where press.modifiers.contains(.shift): model.enter(continuing: true)
                 case .escape: model.escape()
+                case .delete where model.fill != nil && model.shownText.isEmpty: model.escape() // deletes the way out
                 case _ where press.modifiers.subtracting(.shift).isEmpty && model.pointerKey(press.characters): break // H J K L nudge
                 case _ where press.modifiers.subtracting(.shift).isEmpty && model.typeDirection(press.characters): break // Shift types + < >
                 case "u" where press.modifiers.contains(.control): model.text = "" // discard, like a shell
@@ -688,7 +720,7 @@ struct PaletteView: View {
             }
     }
 
-    @ViewBuilder var content: some View {
+    @ViewBuilder func content(_ height: CGFloat) -> some View {
         let rows = model.matches
         if let cmd = model.desktopCommand, model.desktops.count > 0 {
             desktopStrip(cmd)
@@ -699,8 +731,9 @@ struct PaletteView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.97)))
         }
         if let wins = model.windowMatches {
-            if !wins.isEmpty {
-                windowGrid(wins)
+            if !wins.isEmpty || model.fill != nil {
+                // In the space to fill, room above and below for the title of the preview behind.
+                windowGrid(wins, most: model.fill == nil ? 480 : min(480, max(height - 274, 146)))
                     .transition(.opacity.combined(with: .scale(scale: 0.97)))
             }
         } else if let apps = model.appMatches {
@@ -993,15 +1026,16 @@ struct PaletteView: View {
 
     // "b ": every window as a picture, under its desktop. Up to about three rows tall; scrolls
     // to keep the highlight in view. Pictures arrive as they're taken; the app icon until then
-    // (or without Screen Recording).
-    func windowGrid(_ wins: [WindowItem]) -> some View {
+    // (or without Screen Recording). Picking a window for the space left, it's headed by that space.
+    func windowGrid(_ wins: [WindowItem], most: CGFloat) -> some View {
         let rows = Palette.gridRows(wins)
         let starts = rows.indices.filter { $0 == 0 || wins[rows[$0][0]].group != wins[rows[$0 - 1][0]].group }
         return ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
+                    if let title = model.fillTitle { fillHeader(title, wins.first?.group ?? "No matching windows") }
                     ForEach(rows.indices, id: \.self) { r in
-                        if starts.contains(r) { sectionHeader(wins[rows[r][0]].group, first: r == 0) }
+                        if model.fill == nil, starts.contains(r) { sectionHeader(wins[rows[r][0]].group, first: r == 0) }
                         HStack(spacing: 4) {
                             ForEach(rows[r], id: \.self) { i in
                                 windowTile(wins[i], selected: i == model.selected)
@@ -1014,14 +1048,14 @@ struct PaletteView: View {
                 }
             }
             .scrollIndicators(.never)
-            .frame(height: min(CGFloat(rows.count) * 146 + CGFloat(starts.count) * 26, 480))
+            .frame(height: min(CGFloat(rows.count) * 146 + CGFloat(model.fill == nil ? starts.count : 1) * 26, most))
             .onChange(of: model.selected) { scroll.scrollTo(model.selected) }
         }
         .padding(8)
         .glass(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .animation(motion(0.18) ?? .linear(duration: 0.1), value: wins.map(\.id))
         .animation(motion(0.15), value: model.selected)
-        .task(id: wins.map(\.id)) { if store.windowPreviews { model.loadShots(wins.map(\.id).filter { model.windowShots[$0] == nil }) } }
+        .task(id: [model.shotRound] + wins.map { Int($0.id) }) { if store.windowPreviews { model.loadShots(wins.map(\.id)) } }
     }
 
     func windowTile(_ w: WindowItem, selected: Bool) -> some View {
@@ -1128,6 +1162,20 @@ struct PaletteView: View {
             }
         }
         .contentShape(Rectangle())
+    }
+
+    // "Fill Right Half" above the windows that can go there, with their desktop beside it.
+    func fillHeader(_ title: String, _ note: String) -> some View {
+        HStack {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Spacer()
+            Text(note).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 16)
+        .frame(height: 22)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 
     // Group name above a run of rows or tiles; the first one sits closer to the top.
@@ -1246,16 +1294,20 @@ struct EdgeGlow: View {
 
 struct LayoutPreview: View {
     @ObservedObject var model: Palette
+    @ObservedObject var store = Store.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { g in
             if let r = model.layoutPreview {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.18))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.55), lineWidth: 2))
-                    .frame(width: max(0, g.size.width * r.width - 16), height: max(0, g.size.height * r.height - 16))
+                let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                let size = CGSize(width: max(0, g.size.width * r.width - 16), height: max(0, g.size.height * r.height - 16))
+                shape.fill(Color.accentColor.opacity(0.18))
+                    .overlay { if let w = model.fillPick { picture(w, size) } }
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color.white.opacity(0.55), lineWidth: 2))
+                    .overlay(alignment: .top) { if let title = model.fillTitle { badge(title).padding(12) } }
+                    .frame(width: size.width, height: size.height)
                     .position(x: g.size.width * r.midX, y: g.size.height * r.midY)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
             }
@@ -1276,6 +1328,37 @@ struct LayoutPreview: View {
         }
         // Switching h to l slides the box across (spatial: shows where the window goes).
         .animation(reduceMotion ? .linear(duration: 0.1) : .spring(duration: 0.25, bounce: 0), value: model.layoutPreview)
+        .animation(.linear(duration: reduceMotion ? 0.1 : 0.18), value: model.fillPick?.id)
+    }
+
+    // The window highlighted in the fill picker, faint, where it would go: cropped from the top
+    // left, as it will take another shape there. Only the tint until its picture arrives.
+    @ViewBuilder func picture(_ w: WindowItem, _ size: CGSize) -> some View {
+        if store.windowPreviews, let shot = model.windowShots[w.id] {
+            Image(nsImage: shot).resizable().aspectRatio(contentMode: .fill)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .opacity(0.6)
+                .id(w.id) // another window fades in over the last, instead of swapping
+                .transition(.opacity)
+        }
+    }
+
+    // The space's name and the window to go there, by the top edge, clear of the picker in the middle.
+    func badge(_ title: String) -> some View {
+        HStack(spacing: 8) {
+            if let icon = model.fillPick?.icon { Image(nsImage: icon).resizable().frame(width: 22, height: 22) }
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).font(.system(size: 12, weight: .semibold))
+                if let w = model.fillPick {
+                    Text(w.title.isEmpty ? w.app : w.title).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .frame(maxWidth: 320)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 

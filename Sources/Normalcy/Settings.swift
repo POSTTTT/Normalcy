@@ -543,6 +543,13 @@ struct GeneralSettings: View {
     var directionKeys: String {
         Action.directions.map { a in store.defs.first { $0.id == a.rawValue }?.trigger ?? "" }.joined()
     }
+    var directionClashes: [String] {
+        let built = Action.directions + [.leftThird, .centerThird, .rightThird, .leftTwoThirds, .rightTwoThirds, .topLeft, .topRight, .bottomLeft, .bottomRight]
+        return store.defs.compactMap { d in
+            guard let a = Action(rawValue: d.id), built.contains(a), let p = store.problem(d) else { return nil }
+            return "\(a.title): \(p)"
+        }
+    }
     var directionPreset: Binding<String> {
         Binding(get: { directionKeys }, set: { p in store.defs = CommandDef.setDirections(Array(p).map(String.init), in: store.defs) })
     }
@@ -574,6 +581,8 @@ struct GeneralSettings: View {
                         }
                     }
                 }
+                // Custom keys can build triggers ("d", "ws"…) other commands may already use.
+                ForEach(directionClashes, id: \.self) { Text($0).font(.caption).foregroundStyle(.red) }
             } header: {
                 Text("Direction Keys")
             } footer: {
@@ -809,7 +818,7 @@ struct CommandSettings: View {
 struct WindowSettings: View {
     @ObservedObject var store = Store.shared
     // Direction keys in left, down, up, right order.
-    static let presets = [("hjkl", "H J K L"), ("aswd", "W A S D"), ("jkil", "I J K L")]
+    static let presets = [("hjkl", "H J K L"), ("jkil", "I J K L")]
 
     var body: some View {
         CommandGroups(groups: ["Halves", "Thirds", "Quarters", "Fill & Center", "Resize"],
